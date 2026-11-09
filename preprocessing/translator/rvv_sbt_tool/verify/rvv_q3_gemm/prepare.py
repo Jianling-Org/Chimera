@@ -44,8 +44,10 @@ def prepare(references, output, translator_root=ROOT):
 
     workload = json.loads((HERE / "workload.json").read_text())
     source = HERE / "source.dump"
-    function = next(function for function in AsmParser().parse_file_functions(source)
-                    if function.name == workload["primary_symbol"])
+    function = next((function for function in AsmParser().parse_file_functions(source)
+                     if function.name == workload["primary_symbol"]), None)
+    if function is None:
+        raise ValueError(f"{source}: missing primary symbol {workload['primary_symbol']!r}")
     encoded = bytearray()
     for match in re.finditer(r"(?m)^\s*([0-9a-f]+):\s+([0-9a-f]+)\s+", source.read_text()):
         pc, word = int(match[1], 16), match[2]
@@ -61,14 +63,20 @@ def prepare(references, output, translator_root=ROOT):
         '.text\n.globl bench_kernel\n.type bench_kernel,@function\n'
         'bench_kernel:\n.incbin "kernel.bin"\n.size bench_kernel,.-bench_kernel\n'
     )
+    reverse_entries = {}
     for direction, translate in (("forward", forward), ("reverse", reverse)):
-        assembly = translate(relabeled(function), tls_state=True)
-        if any(token in assembly.lower() for token in
-               ("fallback", "unsupported", "unimplemented", "# error:")):
-            raise ValueError(f"Incomplete {direction} translation")
+        assembly = translate(relabeled(function), tls_state=True, strict=True)
         (output / f"{direction}.S").write_text(assembly + "\n")
+        if direction == "reverse":
+            reverse_entries = {
+                mode: len(re.findall(rf"(?m)^\.Lbench_kernel_{mode}_[0-9a-f]+:", assembly))
+                for mode in ("cold", "warm")
+            }
+            reverse_entries["independent"] = len(re.findall(
+                r"(?m)^\.L_bench_kernel_[0-9a-f]+:", assembly
+            ))
     for name in ("translated.c", "build.sh", "run.py", "workload.json",
-                 "paired.c", "build_paired.sh", "run_paired.py"):
+                 "paired.c", "build_paired.sh", "run_paired.py", "validation.py"):
         shutil.copy2(HERE / name, output / name)
     for name, expected in workload["reference_sha256"].items():
         path = references / f"{name}.ref"
@@ -82,6 +90,8 @@ def prepare(references, output, translator_root=ROOT):
         "source_instructions": len(function.instructions),
         "vector_instructions": sum(i.opcode.startswith("v") for i in function.instructions),
         "state_base_mode": "initial-exec", "branch_targets": "per-source-PC local labels",
+        "reverse_entries": reverse_entries,
+        "reverse_entry_mode": "dual" if reverse_entries["warm"] else "independent",
         "translator_sha256": {str(path.relative_to(translator_root)): sha(path)
                               for path in [translator_root / "rvv_sbt_rvv.py", translator_root / "rvv_sbt_rvv1024.py",
                                            *sorted((translator_root / "src").rglob("*.py"))]},

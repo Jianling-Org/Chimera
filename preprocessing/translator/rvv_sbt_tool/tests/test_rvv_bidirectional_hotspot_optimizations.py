@@ -17,6 +17,16 @@ from rvv_sbt_rvv import translate as forward
 from rvv_sbt_rvv1024 import translate as reverse
 
 
+
+def _assert_preserved_source_zero(output):
+    guard = re.search(r'ld\s+(\w+),\s*0\(\w+\).*CSR.vstart\n\s*beqz\s+\1,', output)
+    assert guard
+    assert not re.search(r'^\s*sd\s+zero,\s*0\(\w+\).*CSR.vstart', output, re.M)
+    postamble = output.index('Guarded zero source vstart remains zero')
+    assert guard.end() < postamble
+    return postamble
+
+
 @pytest.mark.parametrize("command", (
     "vadd.vv v8, v16, v24", "vle32.v v8, (a0)",
     "vfmacc.vv v8, v16, v24", "vfwmacc.vv v8, v16, v24",
@@ -26,7 +36,7 @@ def test_reverse_non_saturating_instructions_restore_but_do_not_recapture_vcsr(c
     output = reverse(AsmParser().parse_string(command), init_vtype="sew=32,lmul=1", raw=True)
     assert "csrw    vcsr," in output
     assert len(re.findall(r"csrr\s+\w+,\s*vcsr", output)) == 1
-    assert "源 CSR.vstart = 0" in output
+    _assert_preserved_source_zero(output)
     assert "vcsr" not in build_transition_registry().require(command.split()[0]).state_writes
 
 
@@ -185,14 +195,15 @@ def test_reverse_unmasked_unit_load_commits_with_the_source_active_vl(eew, sew, 
     assert load is not None and store is not None and source_vl is not None
     assert load.group(1) == store.group(1)
     assert source_vl.start() < load.start() < store.start()
-    assert re.search(rf"vsetvli\s+zero,\s*{source_vl.group(1)},\s*e{sew},\s*m1,\s*tu,\s*mu",
+    target_lmul = "mf4" if (sew, lmul) == (16, 1) else "m1"
+    assert re.search(rf"vsetvli\s+zero,\s*{source_vl.group(1)},\s*e{sew},\s*{target_lmul},\s*tu,\s*mu",
                      output[:load.start()])
     assert "vsetvli" not in output[load.end():store.start()]
     assert re.search(rf"addi\s+{store.group(2)},\s*t6,\s*768\b", output)
     assert len(re.findall(r"^\s*vle\d+\.v\s", output, re.M)) == 1
     assert "csrw    vcsr," in output
     assert not re.search(r"^\s*csrw\s+vstart,", output, re.M)
-    assert "源 CSR.vstart = 0" in output
+    _assert_preserved_source_zero(output)
 
 
 @pytest.mark.parametrize("eew,lmul,byte_count", ((64, 1, 64), (32, 8, 256)))
@@ -269,7 +280,7 @@ def test_reverse_load_then_scalar_t6_result_commits_state_before_the_output():
                      init_vtype="sew=32,lmul=8", raw=True, tls_state=False)
     result = re.search(r"^\s*vmv\.x\.s\s+t6,\s*v8$", output, re.M)
     assert result is not None
-    assert output.rfind("源 CSR.vstart = 0", 0, result.start()) >= 0
+    assert _assert_preserved_source_zero(output[:result.start()]) < result.start()
     restore = output[result.end():]
     assert not re.search(r"^\s*ld\s+t6,", restore, re.M)
 
@@ -363,7 +374,7 @@ def test_aliased_source_addresses_advance_once_after_all_reads(command, expected
 
 def _state_vector_accesses(output, mnemonic):
     accesses = []
-    for operation in re.finditer(rf"^\s*{re.escape(mnemonic)}\s+(v\d+),\s*\((\w+)\)$", output, re.M):
+    for operation in re.finditer(rf"^\s*{re.escape(mnemonic)}\s+(v\d+),\s*\((\w+)\)(?:\s+#.*)?$", output, re.M):
         address = operation.group(2)
         pointers = re.findall(rf"^\s*(?:addi\s+{address},\s*t6,\s*(\d+)|mv\s+{address},\s*t6)\s+# CHIMERA_STATE_BASE$",
                               output[:operation.start()], re.M)
@@ -418,7 +429,7 @@ def test_reverse_arithmetic_commits_with_the_same_source_active_vl(command, lmul
     assert "vsetvli" not in output[configuration.end():store.start()]
     assert "csrw    vcsr," in output
     assert not re.search(r"^\s*csrw\s+vstart,", output, re.M)
-    assert "源 CSR.vstart = 0" in output
+    _assert_preserved_source_zero(output)
 
 
 @pytest.mark.parametrize("command,sew,lmul", (
@@ -457,7 +468,7 @@ def test_reverse_active_arithmetic_preserves_the_guest_t6_and_state_base(scalar)
     restore = output.rsplit("# 恢复 RVV 翻译块现场:", 1)[1]
     assert re.search(rf"ld\s+t6,\s*{saved.group(1)}\(sp\)", restore)
     assert "csrw    vcsr," in output
-    assert "源 CSR.vstart = 0" in output
+    _assert_preserved_source_zero(output)
 
 
 @pytest.mark.parametrize("command, vtype", (
@@ -480,18 +491,18 @@ def test_reverse_other_shapes_keep_complete_raw_pack_and_unpack(command, vtype):
     assert "fallback" not in output.lower()
 
 
-@pytest.mark.parametrize("command, sew, source_lmul, target_lmul, operand_eews", (
-    ("vfmacc.vv v8, v16, v24", 32, Fraction(8), Fraction(2), (32, 32, 32)),
-    ("vmacc.vv v8, v16, v24", 32, Fraction(2), Fraction(1, 2), (32, 32, 32)),
-    ("vfwmacc.vv v8, v10, v11", 16, Fraction(1), Fraction(1, 4), (32, 16, 16)),
+@pytest.mark.parametrize("command, sew, source_lmul, target_lmul, operand_eews, policy", (
+    ("vfmacc.vv v8, v16, v24", 32, Fraction(8), Fraction(2), (32, 32, 32), r"tu,\s*mu"),
+    ("vmacc.vv v8, v16, v24", 32, Fraction(2), Fraction(1, 2), (32, 32, 32), r"ta,\s*ma"),
+    ("vfwmacc.vv v8, v10, v11", 16, Fraction(1), Fraction(1, 4), (32, 16, 16), r"tu,\s*mu"),
 ))
 def test_reverse_tight_execution_matches_source_capacity_and_retains_source_csrs(
-    command, sew, source_lmul, target_lmul, operand_eews,
+    command, sew, source_lmul, target_lmul, operand_eews, policy,
 ):
     output = reverse(AsmParser().parse_string(command),
                      init_vtype=f"sew={sew},lmul={source_lmul}", raw=True)
     execution = re.search(
-        rf"vsetvli\s+zero,\s*\w+,\s*e{sew},\s*(m[1248]|mf[248]),\s*tu,\s*mu"
+        rf"vsetvli\s+zero,\s*\w+,\s*e{sew},\s*(m[1248]|mf[248]),\s*{policy}"
         r"\s+# 以源 VL 在 RVV1024 临时组执行", output,
     )
     assert execution is not None
@@ -506,7 +517,7 @@ def test_reverse_tight_execution_matches_source_capacity_and_retains_source_csrs
         assert SOURCE_VLENB * source_lmul * eew / sew == TARGET_VLENB * target_emul
     assert "csrw    vcsr," in output
     assert len(re.findall(r"csrr\s+\w+,\s*vcsr", output)) == 1
-    assert "源 CSR.vstart = 0" in output
+    _assert_preserved_source_zero(output)
     assert not re.search(r"\bsd\s+[^\n]*# (?:源 )?CSR\.(?:vl|vtype|vlenb|vcsr)\b", output)
     writes = build_transition_registry().require(command.split()[0]).state_writes
     assert not ({"vl", "vtype", "vlenb", "vcsr"} & set(writes))
@@ -556,7 +567,7 @@ def test_reverse_q3_active_mac_uses_one_capacity_matched_vtype_through_commit():
     output = reverse(AsmParser().parse_string("vmacc.vx v31, a0, v31"),
                      init_vtype="sew=16,lmul=1,ta,ma", raw=True)
     source_vl = re.search(r"^\s*ld\s+(\w+),.*# 源 CSR.vl$", output, re.M)
-    configuration = re.search(r"^\s*vsetvli\s+zero,\s*(\w+),\s*e16,\s*mf4,\s*tu,\s*mu", output, re.M)
+    configuration = re.search(r"^\s*vsetvli\s+zero,\s*(\w+),\s*e16,\s*mf4,\s*ta,\s*ma", output, re.M)
     store = re.search(r"^\s*vse16\.v\s+v\d+,\s*\(\w+\)$", output, re.M)
     assert source_vl is not None and configuration is not None and store is not None
     assert source_vl[1] == configuration[1]
@@ -644,7 +655,7 @@ def test_q3_byte_overwrite_uses_only_semantic_inputs_and_partial_commit(command)
     assert _state_vector_accesses(output[native.end():],'vse8.v')==[(native[1],256)]
     assert build_transition_registry().require(command.split()[0]).reads_old_vd is False
     assert len(re.findall(r'^\s*vsetvli\s',output,re.M))==1
-    assert re.search(r'vsetvli\s+zero,\s*\w+,\s*e8,\s*mf8,\s*tu,\s*mu',output)
+    assert re.search(r'vsetvli\s+zero,\s*\w+,\s*e8,\s*mf8,\s*ta,\s*ma',output)
 
 
 @pytest.mark.parametrize("command", ('vand.vi v8, v16, 15','vsrl.vx v8, v16, a1','vle8.v v8, (a0)'))
@@ -654,7 +665,9 @@ def test_q3_guard_reuses_only_dead_comparison_value_and_vset_clears_start(comman
     assert value is not None
     assert re.search(rf'csrr\s+{value[1]},\s*vlenb',output)
     assert re.search(rf'ld\s+{value[1]},\s*0\({value[2]}\).*CSR.vstart',output)
-    assert 'csrw    vcsr,' in output and '源 CSR.vstart = 0' in output
+    assert 'csrw    vcsr,' in output
+    assert 'Guarded zero source vstart remains zero' in output
+    assert not re.search(r'^\s*sd\s+zero,\s*0\(\w+\).*CSR.vstart', output, re.M)
     assert not re.search(r'^\s*csrw\s+vstart,',output,re.M)
     assert re.search(r'^\s*vsetvli\s',output,re.M)
 
@@ -682,16 +695,22 @@ def test_reverse_vcsr_equal_branch_uses_distinct_live_values_and_keeps_writeback
     actual = re.search(r"csrr\s+(\w+),\s*vcsr", output)
     branch = re.search(r"beq\s+(\w+),\s*(\w+),\s*(\.L_rvv1024_vcsr_equal_\d+)", output)
     assert source and actual and branch
-    assert actual[1] == source[2] and actual[1] != source[1]
+    assert actual[1] != source[1]
+    assert source[2] in {actual[1], source[1]}
+    if actual[1] == source[2]:
+        assert source.end() < actual.start()
+    assert max(source.end(), actual.end()) < branch.start()
     assert (branch[1], branch[2]) == (actual[1], source[1])
+    restore = re.search(rf"csrw\s+vcsr,\s*{source[1]}\b", output)
+    assert restore and branch.end() < restore.start() < output.index(branch[3] + ":")
     assert output.index("源 CSR.vstart") < actual.start()
     assert output.index("csrw    vcsr,") < output.index(branch[3] + ":")
-    assert "源 CSR.vstart = 0" in output
+    _assert_preserved_source_zero(output)
     if command.startswith("vnclip"):
         assert "捕获目标执行后的 vcsr" in output
     if command.startswith("vmv.x.s"):
         result = re.search(r"^\s*vmv\.x\.s\s+t6,", output, re.M)
-        assert result and output.index("源 CSR.vstart = 0") < result.start()
+        assert result and _assert_preserved_source_zero(output) < result.start()
 
 
 @pytest.mark.parametrize('command, expected_loads', (
@@ -712,7 +731,7 @@ def test_reverse_masked_halfword_add_keeps_inactive_lanes_and_reuses_alias_snaps
     assert not re.search(r'^\s*(?:vle8\.v|vse8\.v|vmv1r\.v)\s', output, re.M)
     assert operation[1] == operation[2] if expected_loads == 1 else operation[1] != operation[2]
     assert len(re.findall(r'^\s*sd\s+\w+,\s*\d+\(sp\)', output, re.M)) == 3
-    assert output.index('源 CSR.vstart = 0') < output.index('# 恢复 RVV 翻译块现场')
+    assert output.index('Guarded zero source vstart remains zero') < output.index('# 恢复 RVV 翻译块现场')
 
 
 @pytest.mark.parametrize('vd, vs', (('v8', 'v16'), ('v0', 'v31'), ('v31', 'v1')))
@@ -724,7 +743,7 @@ def test_reverse_halfword_zero_extend_commits_only_active_bytes(vd, vs):
     assert _state_vector_accesses(output[operation.end():], 'vse16.v') == [(operation[1], int(vd[1:])*32)]
     assert not re.search(r'^\s*vse8\.v\s', output, re.M)
     assert len(re.findall(r'^\s*vsetvli\s', output, re.M)) == 1
-    assert re.search(r'vsetvli\s+zero,\s*\w+,\s*e16,\s*mf4,\s*tu,\s*mu', output)
+    assert re.search(r'vsetvli\s+zero,\s*\w+,\s*e16,\s*mf4,\s*ta,\s*ma', output)
     assert SOURCE_VLENB*Fraction(1,2) == TARGET_VLENB*Fraction(1,8) == 16
     assert len(re.findall(r'^\s*sd\s+\w+,\s*\d+\(sp\)', output, re.M)) == 3
     assert not re.search(r'^\s*sd\s+[^\n]*# (?:源 )?CSR\.(?:vl|vtype|vlenb|vcsr)\b', output, re.M)
@@ -747,8 +766,8 @@ def test_reverse_mask_extend_optimizations_keep_other_forms_on_existing_transfer
 
 def test_reverse_active_mac_does_not_borrow_unused_transfer_gpr():
     output = reverse(AsmParser().parse_string('vmacc.vx v8, a1, v16'), init_vtype='sew=16,lmul=1', raw=True)
-    spills = re.findall(r'^\s*sd\s+(\w+),\s*\d+\(sp\)', output, re.M)
-    assert spills == ['t0', 't1', 't6']
+    spills = re.findall(r'^\s*sd\s+(\w+),\s*(\d+)\(sp\)', output, re.M)
+    assert spills == [('t6', '16'), ('t0', '0'), ('t1', '8')]
     assert len(re.findall(r'^\s*vsetvli\s', output, re.M)) == 1
     assert len(_state_vector_accesses(output, 'vle16.v')) == 2
     assert len(_state_vector_accesses(output, 'vse16.v')) == 1
@@ -782,9 +801,12 @@ def test_reverse_mac_preserves_guarded_zero_vstart_without_rewriting_csr_page(sc
 ))
 def test_reverse_mac_zero_vstart_fold_keeps_other_forms_and_external_stores_conservative(command, vtype):
     output = reverse(AsmParser().parse_string(command), init_vtype=vtype, raw=True)
-    assert '源 CSR.vstart = 0' in output
-    assert 'Guarded zero source vstart remains zero' not in output
-    assert re.search(r'^\s*sd\s+zero,\s*0\(\w+\).*CSR.vstart', output, re.M)
+    if 'store' in build_transition_registry().require(command.split()[0]).category:
+        assert '源 CSR.vstart = 0' in output
+        assert 'Guarded zero source vstart remains zero' not in output
+        assert re.search(r'^\s*sd\s+zero,\s*0\(\w+\).*CSR.vstart', output, re.M)
+    else:
+        _assert_preserved_source_zero(output)
 
 
 @pytest.mark.parametrize('scalar', ('a0', 't0', 't1', 't2', 't6', 'x31'))
@@ -816,4 +838,202 @@ def test_reverse_mac_retains_vd_address_in_dead_vl_temp_through_commit(scalar):
 def test_reverse_mac_address_retention_keeps_raw_transfer_controls(command,vtype):
     output = reverse(AsmParser().parse_string(command),init_vtype=vtype,raw=True)
     assert re.search(r'^\s*vse8\.v\s',output,re.M)
-    assert 'Guarded zero source vstart remains zero' not in output
+    _assert_preserved_source_zero(output)
+
+
+@pytest.mark.parametrize('command,vtype', (
+    ('vand.vi v8, v16, 15', 'sew=8,lmul=0.5'),
+    ('vsrl.vx v8, v8, t2', 'sew=8,lmul=0.5'),
+    ('vadd.vi v8, v8, -4, v0.t', 'sew=16,lmul=1'),
+    ('vzext.vf2 v8, v16', 'sew=16,lmul=1'),
+))
+def test_reverse_payload_only_hotspots_keep_guarded_zero_without_csr_store(command, vtype):
+    output = reverse(AsmParser().parse_string(command), init_vtype=vtype, raw=True)
+    guard = re.search(r'ld\s+\w+,\s*0\(\w+\).*CSR.vstart', output)
+    operation = re.search(r'^\s*' + re.escape(command.split()[0]) + r'\s+', output, re.M)
+    assert guard and operation and guard.start() < operation.start()
+    assert 'Guarded zero source vstart remains zero' in output
+    assert not re.search(r'^\s*sd\s+zero,\s*0\(\w+\).*CSR.vstart', output, re.M)
+    assert output.count('ebreak') == 1
+
+
+@pytest.mark.parametrize('command,spills', (
+    ('vand.vi v8, v16, 15', ['t0', 't1', 't6']),
+    ('vsrl.vx v8, v8, a1', ['t0', 't1', 't6']),
+    ('vsrl.vx v8, v8, t2', ['t0', 't1', 't6']),
+    ('vsrl.vx v8, v8, t0', ['t1', 't2', 't6']),
+))
+def test_reverse_byte_active_paths_do_not_borrow_an_unused_transfer_gpr(command, spills):
+    output = reverse(AsmParser().parse_string(command), init_vtype='sew=8,lmul=0.5', raw=True)
+    saves = re.findall(r'^\s*sd\s+(\w+),\s*(\d+)\(sp\)$', output, re.M)
+    restores = re.findall(r'^\s*ld\s+(\w+),\s*(\d+)\(sp\)$', output, re.M)
+    slots = [(register, str(index * 8)) for index, register in enumerate(spills)]
+    assert saves == [slots[-1], *slots[:-1]]
+    assert restores == slots
+    assert len(re.findall(r'^\s*vsetvli\s', output, re.M)) == 1
+    assert len(_state_vector_accesses(output, 'vle8.v')) == 1
+    assert len(_state_vector_accesses(output, 'vse8.v')) == 1
+    if command.endswith(', t2'):
+        assert re.search(r'^\s*vsrl\.vx\s+v\d+,\s*v\d+,\s*t2$', output, re.M)
+
+
+@pytest.mark.parametrize('scalar', ('t6', 'x31', 'sp', 'x2'))
+def test_reverse_byte_active_shift_preserves_guest_scalar_aliases(scalar):
+    output = reverse(AsmParser().parse_string(f'vsrl.vx v8, v8, {scalar}'),
+                     init_vtype='sew=8,lmul=0.5', raw=True, tls_state=False)
+    operation = re.search(r'^\s*vsrl\.vx\s+v\d+,\s*v\d+,\s*(\w+)$', output, re.M)
+    assert operation and operation[1] not in {'t6', 'x31', 'sp', 'x2'}
+    prefix = output[:operation.start()]
+    if scalar in {'t6', 'x31'}:
+        saved = re.search(r'^\s*sd\s+t6,\s*(\d+)\(sp\)$', prefix, re.M)
+        assert saved and re.search(rf'ld\s+{operation[1]},\s*{saved[1]}\(sp\)', prefix)
+    else:
+        assert re.search(rf'^\s*addi\s+{operation[1]},\s*sp,\s*\d+', prefix, re.M)
+    saves = re.findall(r'^\s*sd\s+(\w+),\s*(\d+)\(sp\)$', output, re.M)
+    restore = output.rsplit('# 恢复 RVV 翻译块现场:', 1)[1]
+    assert saves == re.findall(r'^\s*ld\s+(\w+),\s*(\d+)\(sp\)$', restore, re.M)
+
+
+def _reverse_vlmax_match_values(output):
+    mask = re.search(r'^\s*andi\s+(\w+),\s*\1,\s*(-?\d+)$', output, re.M)
+    assert mask
+    matches = list(re.finditer(
+        rf'^\s*(?:xori\s+{mask[1]},\s*{mask[1]},\s*(\d+)\s*\n\s*)?'
+        rf'beqz\s+{mask[1]},\s*(\S+)$',
+        output[mask.end():], re.M,
+    ))
+    assert matches
+    assert len({match[2] for match in matches}) == 1
+    suffix = output[mask.end():]
+    rejection = re.search(r'^\s*ebreak\b', suffix, re.M)
+    first_store = re.search(r'^\s*sd\s', suffix, re.M)
+    assert rejection and first_store and matches[-1].end() < rejection.start() < first_store.start()
+    assert suffix.index(matches[0][2] + ':') > rejection.start()
+    assert not re.search(r'^\s*j\s+', suffix[matches[-1].end():rejection.start()], re.M)
+    values = []
+    value = 0
+    for match in matches:
+        value ^= int(match[1] or 0)
+        values.append(value)
+    return int(mask[2]), values
+
+
+@pytest.mark.parametrize('vtype,command,expected', (
+    ('sew=16,lmul=1', 'vsetvli zero, zero, e16, m1, ta, ma', {7, 8, 17, 26}),
+    ('sew=32,lmul=1', 'vsetvli zero, zero, e32, m1, ta, ma', {6, 15, 16, 25}),
+    ('sew=8,lmul=0.125', 'vsetvli zero, zero, e8, mf8, ta, ma', {5, 14, 23, 24}),
+    ('sew=8,lmul=1', 'vsetvli zero, zero, e8, m1, ta, ma', {0, 9, 18, 27}),
+))
+def test_reverse_x0_x0_checks_all_equivalent_runtime_vtypes(vtype, command, expected):
+    output = reverse(AsmParser().parse_string(command), init_vtype=vtype, raw=True)
+    mask, values = _reverse_vlmax_match_values(output)
+    assert set(values) == expected and len(values) == len(expected)
+    assert mask & ((1 << 64) - 1) == ((1 << 64) - 1) ^ (3 << 6)
+    assert re.search(r'ld\s+\w+,\s*40\(\w+\).*CSR.vtype', output)
+    assert 'CSR.vl 保持原值' in output
+    assert not re.search(r'^\s*sd\s+[^\n]*# 源 CSR.vl$', output, re.M)
+
+
+@pytest.mark.parametrize('initial', ('sew=8,lmul=0.5', 'sew=16,lmul=1', 'sew=64,lmul=1'))
+def test_reverse_x0_x0_static_state_only_changes_match_order(initial):
+    output = reverse(AsmParser().parse_string('vsetvli zero, zero, e16, m1, ta, ma'),
+                     init_vtype=initial, raw=True)
+    _mask, values = _reverse_vlmax_match_values(output)
+    assert set(values) == {7, 8, 17, 26}
+    assert re.search(r'ld\s+\w+,\s*40\(\w+\).*CSR.vtype', output)
+
+
+@pytest.mark.parametrize('avl,sew,lmul,vlmax', ((0, 8, 1, 32), (1, 8, 1, 32), (31, 16, 1, 16), (31, 64, 1, 4)))
+def test_reverse_vsetivli_folds_constant_min_and_commits_before_t6_result(avl, sew, lmul, vlmax):
+    output = reverse(AsmParser().parse_string(f'vsetivli t6, {avl}, e{sew}, m{lmul}, ta, ma'), raw=True)
+    store = re.search(r'^\s*sd\s+(\w+),\s*32\(\w+\).*# 源 CSR.vl$', output, re.M)
+    result = re.search(r'^\s*mv\s+t6,\s*(\w+)', output, re.M)
+    assert store and result and store[1] == result[1] and store.start() < result.start()
+    definitions = re.findall(rf'^\s*li\s+{store[1]},\s*(0x[0-9a-f]+|\d+)\b', output[:store.start()], re.M)
+    assert int(definitions[-1], 0) == min(avl, vlmax)
+    assert 'vsetivli_min_done' not in output and not re.search(r'^\s*bltu\s', output, re.M)
+    assert not re.search(r'^\s*ld\s+t6,', output[result.end():], re.M)
+    assert output.index('CSR.vstart = 0 after vset') < result.start()
+
+
+
+@pytest.mark.parametrize('command,vd_offset,source_offsets', (
+    ('vmseq.vi v8, v16, 0', 256, (512,)),
+    ('vmseq.vi v0, v0, -16', 0, (0,)),
+    ('vmseq.vi v31, v31, 15', 992, (992,)),
+    ('vmsne.vv v8, v8, v24', 256, (256, 768)),
+    ('vmsne.vv v8, v8, v8', 256, (256, 256)),
+))
+def test_reverse_byte_mask_pack_shares_configuration_without_extra_source_bytes(command, vd_offset, source_offsets):
+    output = reverse(AsmParser().parse_string(command), init_vtype='sew=8,lmul=0.5', raw=True)
+    source_vl = re.search(r'^\s*ld\s+(\w+),.*# 源 CSR.vl$', output, re.M)
+    operation = re.search(r'^\s*' + re.escape(command.split()[0]) + r'\s+([^\n]+)$', output, re.M)
+    assert source_vl and operation
+    operands = [operand.strip() for operand in operation[1].split(',')]
+    prefix, suffix = output[:operation.start()], output[operation.end():]
+    assert _state_vector_accesses(prefix, 'vle16.v') == [(operands[0], vd_offset)]
+    assert _state_vector_accesses(prefix, 'vle8.v') == list(zip(operands[1:], source_offsets))
+    pack = re.search(r'^\s*vsetivli\s+zero,\s*16,\s*e8,\s*mf2,\s*tu,\s*mu$', prefix, re.M)
+    assert pack and 16 * 16 // 8 == SOURCE_VLENB and 16 * 8 // 8 == SOURCE_VLENB // 2
+    assert Fraction(1, 2) * 16 / 8 == 1
+    execution = re.search(rf'^\s*vsetvli\s+zero,\s*{source_vl[1]},\s*e8,\s*mf2,\s*tu,\s*mu', prefix, re.M)
+    assert execution and source_vl.start() < pack.start() < execution.start()
+    assert len(re.findall(r'^\s*vsetivli\s', output, re.M)) == 2
+    assert len(re.findall(r'^\s*vsetvli\s', output, re.M)) == 1
+    assert not re.search(r'^\s*v(?:se\d+\.v|s[1248]r\.v)\s', prefix, re.M)
+    assert _state_vector_accesses(suffix, 'vse16.v') == [(operands[0], vd_offset)]
+    unpack = re.search(r'^\s*vsetivli\s+zero,\s*16,\s*e16,\s*mf4,\s*tu,\s*mu$', suffix, re.M)
+    assert unpack and 16 * 16 // 8 == SOURCE_VLENB
+    assert not re.search(r'^\s*(?:sd|ld)\s+t2,\s*\d+\(sp\)', output, re.M)
+    assert not re.search(r'^\s*sd\s+[^\n]*# (?:源 )?CSR\.(?:vl|vtype|vlenb)\b', output, re.M)
+
+
+@pytest.mark.parametrize('command,vtype', (
+    ('vmseq.vi v8, v16, 0', 'sew=8,lmul=1'),
+    ('vmseq.vi v8, v16, 0', 'sew=16,lmul=0.5'),
+    ('vmseq.vi v8, v16, 0', 'sew=32,lmul=1'),
+    ('vmor.mm v8, v16, v24', 'sew=8,lmul=0.5'),
+    ('vmclr.m v8', 'sew=8,lmul=0.5'),
+))
+def test_reverse_shared_byte_mask_pack_keeps_other_shapes_on_raw_transfers(command, vtype):
+    output = reverse(AsmParser().parse_string(command), init_vtype=vtype, raw=True)
+    assert 'fallback' not in output.lower()
+    assert not re.search(r'^\s*vsetivli\s+zero,\s*16,\s*e8,\s*mf2', output, re.M)
+    assert re.search(r'^\s*vle8\.v\s', output, re.M)
+    assert re.search(r'^\s*vse8\.v\s', output, re.M)
+    assert not re.search(r'^\s*vle16\.v\s', output, re.M)
+
+
+
+@pytest.mark.parametrize('command,vtype', (
+    ('vmseq.vi v31, v31, 0', 'sew=8,lmul=0.5'),
+    ('vle8.v v31, (a0)', 'sew=8,lmul=0.5'),
+    ('vle8.v v0, (t6)', 'sew=16,lmul=1'),
+))
+def test_reverse_mask_and_read_only_load_keep_guarded_zero_without_store(command, vtype):
+    output = reverse(AsmParser().parse_string(command), init_vtype=vtype, raw=True)
+    guard = re.search(r'ld\s+(\w+),\s*0\(\w+\).*CSR.vstart\n\s*beqz\s+\1,', output)
+    body = re.search(r'^\s*' + re.escape(command.split()[0]) + r'\s+', output, re.M)
+    assert guard and body and guard.end() < body.start()
+    assert 'Guarded zero source vstart remains zero' in output
+    assert not re.search(r'^\s*sd\s+zero,\s*0\(\w+\).*CSR.vstart', output, re.M)
+    assert build_transition_registry().require(command.split()[0]).vstart_policy.name == 'REQUIRE_ZERO'
+
+
+@pytest.mark.parametrize('command,vtype', (
+    ('vle8.v v8, (a0), v0.t', 'sew=8,lmul=0.5'),
+    ('vle8.v v8, (a0), v0.t', 'sew=16,lmul=1'),
+    ('vle8ff.v v8, (a0)', 'sew=16,lmul=1'),
+    ('vse8.v v8, (a0)', 'sew=8,lmul=0.5'),
+    ('vse8.v v8, (a0), v0.t', 'sew=16,lmul=1'),
+    ('vsse8.v v8, (a0), a1', 'sew=8,lmul=0.5'),
+    ('vmseq.vi v8, v16, 0', 'sew=8,lmul=1'),
+))
+def test_reverse_vstart_fold_keeps_fault_only_first_and_external_stores_conservative(command, vtype):
+    output = reverse(AsmParser().parse_string(command), init_vtype=vtype, raw=True)
+    if 'store' in build_transition_registry().require(command.split()[0]).category:
+        assert '源 CSR.vstart = 0' in output
+        assert 'Guarded zero source vstart remains zero' not in output
+        assert re.search(r'^\s*sd\s+zero,\s*0\(\w+\).*CSR.vstart', output, re.M)
+    else:
+        _assert_preserved_source_zero(output)

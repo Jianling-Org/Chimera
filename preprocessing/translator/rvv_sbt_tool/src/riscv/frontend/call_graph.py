@@ -38,9 +38,9 @@ class CallGraphBuilder:
             if not function.instructions:
                 continue
             local_labels = {
-                instruction.label: instruction.address
+                label: instruction.address
                 for instruction in function.instructions
-                if instruction.label
+                for label in instruction.labels
             }
             for instruction in function.instructions:
                 kind = self._call_kind(instruction, index, function, local_labels)
@@ -116,13 +116,11 @@ class CallGraphBuilder:
         local_labels: dict[str, int],
     ) -> CallEdgeKind | None:
         opcode = instruction.opcode.lower()
-        if opcode == "call":
-            return CallEdgeKind.DIRECT_CALL
-        if opcode == "jalr":
+        if opcode in {"jalr", "c.jalr"}:
             # 即使文本打印了一个绝对地址，jalr 的架构语义仍是寄存器
             # 间接调用；只有后续分析确认目标函数时才允许使用摘要。
             return CallEdgeKind.INDIRECT_CALL if index.is_call(instruction) else None
-        if opcode == "jal":
+        if opcode in {"jal", "call"}:
             if index.is_call(instruction):
                 return CallEdgeKind.DIRECT_CALL
             target = index.resolve_target(instruction, local_labels=local_labels)

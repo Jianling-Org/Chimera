@@ -7,6 +7,7 @@ from riscv.extensions.rvv.translation.contracts import InstructionValidationErro
 from riscv.extensions.rvv.analysis.config import StateTracker
 from riscv.extensions.rvv.analysis.model import LMUL_TOKENS
 from riscv.frontend.model import RVInstruction
+from riscv.frontend.literals import parse_integer_literal
 from typing import Any
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
 from riscv.extensions.rvv.backends.rvv1024_transition.state_view import SOURCE_VLENB
@@ -105,7 +106,7 @@ def _parse_simm5(value: str) -> int:
     objdump 可能输出 ``-1``，也可能输出位模式形式 ``0x1f``。两者都应得到相同
     语义值；范围外的数字不能让汇编器悄悄截断。
     """
-    raw = int(value, 0)
+    raw = parse_integer_literal(value)
     if -16 <= raw <= 15:
         return raw
     if 16 <= raw <= 31:
@@ -115,7 +116,7 @@ def _parse_simm5(value: str) -> int:
 
 def _parse_uimm5(value: str) -> int:
     """解析 shift immediate 的无符号 5-bit 编码。"""
-    raw = int(value, 0)
+    raw = parse_integer_literal(value)
     if not 0 <= raw <= 31:
         raise ValueError(f"无符号 5-bit shift immediate 超出范围: {value}")
     return raw
@@ -139,9 +140,6 @@ def _float_shape(state: StateTracker) -> tuple[int, float, str]:
     sew, lmul, lmul_token, _ = _source_shape(state)
     _require_float_sew(state)
     return sew, lmul, lmul_token
-
-
-SOURCE_VLENB = 32
 
 
 _VECTOR_CSR_ALIASES = {
@@ -218,19 +216,12 @@ VECTOR_CSR_OFFSETS = {
 
 
 def normalize_csr_operand(csr: Any) -> str:
-    """统一 CSR 操作数字面量，支持别名、十进制和十六进制编号。"""
+    """统一 CSR 别名与汇编整数编号。"""
     text = str(csr).strip().lower()
-    if text.startswith("0x"):
-        try:
-            return f"0x{int(text, 16):03x}"
-        except ValueError:
-            return text
-    if text.isdigit():
-        try:
-            return f"0x{int(text, 10):03x}"
-        except ValueError:
-            return text
-    return text
+    try:
+        return f"0x{parse_integer_literal(text):03x}"
+    except ValueError:
+        return text
 
 
 def is_vector_csr(csr: Any) -> bool:
@@ -272,7 +263,7 @@ def _parse_zimm(operand: Any) -> int:
     """解析 CSR immediate 的 5-bit zimm，并在非法文本时给出明确错误。"""
     text = str(operand).strip().lower()
     try:
-        value = int(text, 16) if text.startswith("0x") else int(text, 10)
+        value = parse_integer_literal(text)
     except ValueError as exc:
         raise ValueError(f"CSR zimm 非法: {operand!r}") from exc
     if not 0 <= value <= 31:
@@ -397,12 +388,11 @@ def _index_e16_shape(source_lmul: float, source_sew: int) -> tuple[float, int]:
 def _parse_slide_uimm5(value: str, opcode: str) -> int:
     """解析 slide ``.vi`` 的无符号 5-bit offset。
 
-    RVV 的 ``vslide*.vi`` offset 在编码中只有五位。objdump 既可能打印十进制，
-    也可能打印 ``0x1f``，因此用 ``base=0`` 解析；范围外则 fail-closed，不能
-    依赖目标汇编器截断或报错。
+    RVV 的 ``vslide*.vi`` offset 在编码中只有五位。保留汇编字面量的进制语义，
+    范围外则 fail-closed，不能依赖目标汇编器截断或报错。
     """
     try:
-        offset = int(str(value), 0)
+        offset = parse_integer_literal(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{opcode} 的 uimm 必须是无符号整数: {value!r}") from exc
     if not 0 <= offset <= 31:

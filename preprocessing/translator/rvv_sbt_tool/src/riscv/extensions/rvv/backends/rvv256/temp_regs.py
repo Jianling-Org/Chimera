@@ -10,7 +10,7 @@
 
 import re
 from typing import Iterable
-from riscv.extensions.rvv.translation.temps import record_vreg_group
+from riscv.extensions.rvv.translation.temps import TempRegisterAllocationError, record_vreg_group
 from riscv.frontend.model import RVInstruction
 
 VREG_TEMP_POOL = tuple(f"v{i}" for i in range(24, 32))
@@ -19,11 +19,8 @@ _VREG_RE = re.compile(r"^v(?:[0-9]|[12][0-9]|3[01])$")
 
 def _collect_vreg_uses(insn: RVInstruction) -> set[int]:
     used: set[int] = set()
-    operands = list(insn.operands) if insn.operands else []
-    tokens = [insn.op_str]
-    tokens.extend(str(op) for op in operands)
-    for text in tokens:
-        for token in re.split(r"[^A-Za-z0-9_.]+", text):
+    for operand in insn.operands:
+        for token in re.split(r"[^A-Za-z0-9_.]+", str(operand)):
             m = _VREG_RE.match(token.strip().lower())
             if m:
                 used.add(int(token.strip().lower()[1:]))
@@ -37,7 +34,7 @@ class VRegTempAllocator:
 
     def alloc_vreg(self) -> str:
         if not self._free:
-            raise ValueError("可用临时向量寄存器不足")
+            raise TempRegisterAllocationError("可用临时向量寄存器不足")
         register = self._free.pop(0)
         record_vreg_group(register, 1)
         return register
@@ -60,4 +57,4 @@ class VRegTempAllocator:
                 record_vreg_group(reg, width)
                 return reg
 
-        raise ValueError(f"无法分配宽度为 {width} 的连续临时向量寄存器组")
+        raise TempRegisterAllocationError(f"无法分配宽度为 {width} 的连续临时向量寄存器组")

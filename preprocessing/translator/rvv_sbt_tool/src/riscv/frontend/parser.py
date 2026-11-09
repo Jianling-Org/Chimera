@@ -29,6 +29,7 @@ class AsmParser:
     # 数字局部标签在 GNU 汇编和部分反汇编/手写汇编里都很常见，
     # 分支操作数中的 `1f` / `1b` 也依赖这些标签存在。
     LABEL_PATTERN = re.compile(r'^([a-zA-Z_.][a-zA-Z0-9_.$]*|[0-9]+):\s*$')
+    LABEL_PREFIX_PATTERN = re.compile(r'^([a-zA-Z_.][a-zA-Z0-9_.$]*|[0-9]+):\s*')
 
     # 指令匹配:     addi    sp, sp, -32
     #           vsetvli a4, a0, e64, m8, ta, ma
@@ -38,9 +39,9 @@ class AsmParser:
     )
 
     # llvm-objdump 格式匹配: "       0: f20007d3     	fmv.d.x	fa5, zero"
-    # 支持反汇编输出格式
+    # Require complete instruction bytes so "1: add ..." remains a source label.
     OBJDUMP_PATTERN = re.compile(
-        r'^\s*([0-9a-f]+):\s+([0-9a-f]+)\s+([a-zA-Z_][a-zA-Z0-9_.]*)\s*(.*)$'
+        r'^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}){2,})\s+([a-zA-Z_][a-zA-Z0-9_.]*)\s*(.*)$'
     )
 
     # llvm-objdump 标签行: "000000000000001a <.L6>:"
@@ -111,8 +112,8 @@ class AsmParser:
         for function in functions:
             symbols[function.name] = function.start_addr
             for instruction in function.instructions:
-                if instruction.label:
-                    global_labels[instruction.label] = instruction.address
+                for label in instruction.labels:
+                    global_labels[label] = instruction.address
         return RVProgram(
             functions=functions,
             symbols=symbols,
@@ -128,7 +129,7 @@ class AsmParser:
         """
         functions: List[RVFunction] = []
         current_function: RVFunction | None = None
-        current_label = None
+        pending_labels: list[str] = []
         in_text_section = True
         in_plt_section = False
 
@@ -139,13 +140,13 @@ class AsmParser:
                 continue
 
             if stripped.startswith('Disassembly of section'):
-                in_text_section = ('.text' in stripped)
                 section = stripped.removeprefix('Disassembly of section').strip().removesuffix(':')
+                in_text_section = section == '.text' or section.startswith('.text.')
                 in_plt_section = section == '.plt' or section.startswith('.plt.')
                 # PLT entries supply address/symbol facts for call routing, but
                 # section boundaries must never extend the preceding function.
                 current_function = None
-                current_label = None
+                pending_labels = []
                 continue
 
             if stripped.startswith('file format'):
@@ -167,7 +168,7 @@ class AsmParser:
                     # In particular, do not create a translatable function for
                     # the unnamed dynamic resolver at the start of .plt.
                     current_function = None
-                    current_label = None
+                    pending_labels = []
                     continue
 
                 if current_function is None or not self._is_local_label(label_name):
@@ -176,15 +177,20 @@ class AsmParser:
                         start_addr=addr,
                     )
                     functions.append(current_function)
-                    current_label = label_name
-                else:
-                    current_label = label_name
+                    pending_labels = []
+                if label_name not in pending_labels:
+                    pending_labels.append(label_name)
                 continue
 
-            label_match = self.LABEL_PATTERN.match(stripped)
-            if label_match:
-                current_label = label_match.group(1)
-                continue
+            stripped = self.COMMENT_PATTERN.sub('', stripped).strip()
+            while not self.OBJDUMP_PATTERN.match(stripped):
+                label_match = self.LABEL_PREFIX_PATTERN.match(stripped)
+                if label_match is None:
+                    break
+                label_name = label_match.group(1)
+                if label_name not in pending_labels:
+                    pending_labels.append(label_name)
+                stripped = stripped[label_match.end():]
 
             objdump_insn_match = self.OBJDUMP_PATTERN.match(stripped)
             if objdump_insn_match and current_function is not None:
@@ -193,11 +199,12 @@ class AsmParser:
                     raw_bytes_hex=objdump_insn_match.group(2),
                     opcode=objdump_insn_match.group(3),
                     op_str_raw=objdump_insn_match.group(4),
-                    label=current_label,
+                    label=pending_labels[0] if pending_labels else None,
                     raw_line=line.rstrip('\n') if self.retain_raw_lines else '',
                 )
+                insn.label_aliases = tuple(pending_labels[1:])
                 current_function.instructions.append(insn)
-                current_label = None
+                pending_labels = []
                 continue
 
         return functions
@@ -212,7 +219,7 @@ class AsmParser:
         self.instructions = []
         self.labels = {}
 
-        current_label = None
+        pending_labels: list[str] = []
         address = 0
         in_text_section = True
 
@@ -225,7 +232,8 @@ class AsmParser:
                 continue
 
             if stripped.startswith('Disassembly of section'):
-                in_text_section = ('.text' in stripped)
+                section = stripped.removeprefix('Disassembly of section').strip().removesuffix(':')
+                in_text_section = section == '.text' or section.startswith('.text.')
                 continue
 
             # 跳过文件头等非指令行
@@ -244,17 +252,22 @@ class AsmParser:
             if objdump_label_match:
                 addr_hex = objdump_label_match.group(1)
                 label_name = objdump_label_match.group(2)
-                current_label = label_name
+                if label_name not in pending_labels:
+                    pending_labels.append(label_name)
                 address = int(addr_hex, 16)
-                self.labels[current_label] = address
+                self.labels[label_name] = address
                 continue
 
-            # 检查标准标签行: ".L6:"
-            label_match = self.LABEL_PATTERN.match(stripped)
-            if label_match:
-                current_label = label_match.group(1)
-                self.labels[current_label] = address
-                continue
+            stripped = self.COMMENT_PATTERN.sub('', stripped).strip()
+            while not self.OBJDUMP_PATTERN.match(stripped):
+                label_match = self.LABEL_PREFIX_PATTERN.match(stripped)
+                if label_match is None:
+                    break
+                label_name = label_match.group(1)
+                if label_name not in pending_labels:
+                    pending_labels.append(label_name)
+                self.labels[label_name] = address
+                stripped = stripped[label_match.end():]
 
             # 优先检查 llvm-objdump 指令行: "       0: f20007d3     	fmv.d.x	fa5, zero"
             objdump_insn_match = self.OBJDUMP_PATTERN.match(stripped)
@@ -269,12 +282,12 @@ class AsmParser:
                     raw_bytes_hex=raw_bytes_hex,
                     opcode=opcode,
                     op_str_raw=op_str_raw,
-                    label=current_label,
+                    label=pending_labels[0] if pending_labels else None,
                     raw_line=line.rstrip('\n') if self.retain_raw_lines else '',
                 )
-
+                insn.label_aliases = tuple(pending_labels[1:])
                 self.instructions.append(insn)
-                current_label = None  # 标签已绑定到指令
+                pending_labels = []
                 address += 4  # 假设每条指令 4 字节
                 continue
 
@@ -296,12 +309,13 @@ class AsmParser:
                     opcode=opcode,
                     op_str=op_str,
                     operands=operands,
-                    label=current_label,
+                    label=pending_labels[0] if pending_labels else None,
                     raw_line=line.rstrip('\n') if self.retain_raw_lines else '',
+                    label_aliases=tuple(pending_labels[1:]),
                 )
 
                 self.instructions.append(insn)
-                current_label = None  # 标签已绑定到指令
+                pending_labels = []
                 address += 4  # 假设每条指令 4 字节
 
         return self.instructions

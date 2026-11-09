@@ -6,19 +6,14 @@ from dataclasses import field, dataclass
 from typing import Any, List, Dict, Optional
 from enum import Enum
 import hashlib, json
+import sys
 from array import array
 from bisect import bisect_left
 from collections.abc import Iterator, Mapping
 
 
-class _InstructionMetadata:
-    # Existing callers may attach metadata; allocate its dictionary lazily,
-    # while the declared source fields use slots for the common parsed case.
-    __slots__ = ("__dict__",)
-
-
 @dataclass(slots=True)
-class RVInstruction(_InstructionMetadata):
+class RVInstruction:
     """
     统一的 RISC-V 指令数据对象 (Data Transfer Object)
     连接 Frontend (解码器) 与 Backend (模板引擎) 的桥梁。
@@ -46,6 +41,17 @@ class RVInstruction(_InstructionMetadata):
     target_symbol: Optional[str] = None
 
     successors: tuple[int, ...] = ()
+    label_aliases: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        # Mnemonics are case-insensitive; symbols and raw source remain intact.
+        self.opcode = sys.intern(self.opcode.lower())
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        if not self.label_aliases:
+            return (self.label,) if self.label else ()
+        return tuple(dict.fromkeys(((self.label,) if self.label else ()) + self.label_aliases))
 
     @property
     def base_name(self) -> str:
@@ -199,7 +205,7 @@ class InstructionBlockMap(Mapping[int, int]):
 class ControlFlowGraph:
     """函数级 CFG，以及指令地址到基本块的索引。
 
-    ``entry_address`` 保留为兼容字段，表示函数的主入口。实际分析入口
+    ``entry_address`` 表示函数的主入口。实际分析入口
     使用 ``entry_addresses``：除主入口外，还可以包含没有被当前直接边连接
     到、但可能是冷代码、异常落点或次级函数入口的基本块。只保留单一入口
     会把这些代码错误地当作“已经证明不可达”，进而使后续 vtype 分析无条件
@@ -216,20 +222,15 @@ class ControlFlowGraph:
     edges: tuple[ControlFlowEdge, ...] = ()
     entry_kinds: Dict[int, CFGEntryKind] = field(default_factory=dict)
     unknown_exit_addresses: frozenset[int] = frozenset()
-    # 按源地址建立的快速索引。放在兼容字段之后，避免改变旧的
-    # ``ControlFlowGraph(...)`` 位置参数顺序。控制流重写器会对程序中的
+    # 按源地址建立的快速索引。控制流重写器会对程序中的
     # 每条标量指令查询一次边事实；若每次都线性扫描整个 ``edges``，大型
     # dump 会把本应线性的发射过程拖成平方级。
     edges_by_source: Dict[int, tuple[ControlFlowEdge, ...]] = field(default_factory=dict)
 
     def entry_points(self) -> tuple[int, ...]:
-        """返回本 CFG 的全部候选入口，并兼容旧的单入口构造方式。"""
+        """返回本 CFG 的全部候选入口。"""
 
-        if self.entry_addresses:
-            return self.entry_addresses
-        if self.entry_address is None:
-            return ()
-        return (self.entry_address,)
+        return self.entry_addresses
 
     @property
     def secondary_entry_addresses(self) -> tuple[int, ...]:
@@ -263,13 +264,9 @@ class ControlFlowGraph:
         return tuple(block.successors)
 
     def edges_for_source(self, address: int) -> tuple[ControlFlowEdge, ...]:
-        """返回指定源指令的边事实，保持旧手工构造 CFG 的兼容性。"""
+        """返回指定源指令的边事实。"""
 
-        edges = (
-            self.edges_by_source.get(address, ())
-            if self.edges_by_source
-            else tuple(edge for edge in self.edges if edge.source_address == address)
-        )
+        edges = self.edges_by_source.get(address, ())
         if edges:
             return edges
         block = self.block_for(address)
@@ -419,7 +416,7 @@ class ProgramStructure:
     plt_candidates: dict[int, PLTTarget]
 
 
-def compute_program_fingerprint(program: object) -> str:
+def compute_program_fingerprint(program: RVProgram) -> str:
     """为 ``RVProgram`` 计算与汇编语义相关的稳定输入指纹。
 
     指纹只包含解析后的源程序事实：函数身份、指令地址、操作码、操作
@@ -428,12 +425,12 @@ def compute_program_fingerprint(program: object) -> str:
     一个发射器依赖的源字段都会使旧分析失效。
     """
 
-    functions = getattr(program, "functions", ())
+    functions = program.functions
     digest = hashlib.sha256()
     digest.update(b"[")
     for index, function in enumerate(functions):
         instructions: list[dict[str, object]] = []
-        for instruction in getattr(function, "instructions", ()):
+        for instruction in function.instructions:
             instructions.append(
                 {
                     "address": instruction.address,
@@ -443,6 +440,8 @@ def compute_program_fingerprint(program: object) -> str:
                     "target_symbol": instruction.target_symbol,
                 }
             )
+            if instruction.label_aliases:
+                instructions[-1]["labels"] = instruction.labels
         if index:
             digest.update(b",")
         # Preserve the canonical JSON byte stream while retaining at most one

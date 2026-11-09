@@ -1,93 +1,87 @@
 # IME execution and full-state verification
 
-The runner generates symbolic source and lowers it through the public entry.
-The emitted RVV is executed, not interpreted by a Python model of the lowerer.
-An independent C matrix loop checks all 64 accumulated Int32 outputs modulo
-2^32. All twenty forms (base Int4/Int8 and slide 1/2/3 Int8, each with four
-signedness combinations) use six register arrangements; Int8 adds collision cases and covers every even
-destination, including direct accumulation at v8-v30. These exercise
-destination/temporary collisions, v30/v31 boundaries, identical sources, and
-vs2 sharing the second A register. Three three-instruction sequences additionally
-feed previous results into subsequent IME inputs across changing frame sizes.
-The six layout instructions add four immediates and six register arrangements
-each, including in-place and partial overlaps, odd single-register destinations,
-and v31. Two further sequences combine layout transforms with matrix operations.
+This runner generates symbolic assembly, lowers it through the public entry,
+and executes the emitted RVV against an independent C reference. It covers the
+46 forms, Int8 m1/mf4, mixed dependencies and the documented software layout
+overlap extension. Native A100 comparisons use separate native-legal suites.
+
+## QEMU reference checks
 
 ```sh
 python3 verify/ime_rvv/run_verify.py \
   --cc /path/to/riscv64-elf-gcc \
   --qemu /path/to/qemu-system-riscv64 \
+  --float-format fp16 \
   --build-dir /tmp/ime-rvv-check
 ```
 
-QEMU uses `virt`, one hart, RVV with VLEN=1024 and no vendor IME. The freestanding
-program checks 130,050 cases: e8/e16/e32/e64, all tail/mask policy combinations,
-zero/one/full vl, five data patterns, and nonzero-vstart/m2/vill rejections. The
-reference extracts Int4 elements by bit index; the lowerer instead processes
-two products per packed byte. Patterns cover signed nibble boundaries, distinct
-high/low halves, row markers, random values, and accumulator wraparound. It compares
-all 32 whole vector registers, 32 GPR slots (including sp), all 32 FPRs, and
-vl/vtype/vstart/vcsr/fcsr. A native RVV prefix modifies v31 before the IME input
-snapshot; native RVV stores observe results afterwards. Rejection tests resume
-only after catching the intended illegal-instruction trap and compare unchanged
-architectural state. Stack canaries bound the deepest expansion frame. No
-throughput claim is made.
+QEMU uses `virt`, one hart, VLEN=1024, ELEN=64 and standard half support, without
+vendor IME. The runner's controlled test format defaults to fp16; repeat with
+`--float-format bf16` for the software candidate. This option neither configures
+native MCPM nor establishes native BF16 equivalence.
 
-Layout references use output-index mappings for pack/unpack and scalar bit
-extraction for narrowing. Pack lowering copies aligned scalar chunks; the other transforms use
-RVV narrowing/strided nibble extraction. Each saturated source is tested below,
-at, and above its signed output limits. Initial vcsr varies through all eight
-values, so accidentally setting vxsat or using vxrm is observable. Unsupported
-widths reject with preserved state. The final report separates completed and
-rejected cases. These tests validate the explicit layout interpretation in
-`docs/IME_RVV.md`, not an independently established A100 hardware model.
+The runner writes `case-counts.json` for the generated revision. Check completed
+and rejected counts against that run's generated cases; generating a case set
+does not establish native execution.
 
-## A100 Linux differential comparison
+The suite checks:
 
-On an A100 core, with a vendor compiler supporting `xsmtvdotii` and the explicit
-`i4`/`i8` assembly syntax:
+- All 32x128 B vector registers, all GPRs/FPRs, sp and vl/vtype/vstart/vcsr/fcsr.
+- Non-output bytes, including each mf4 destination's high 96 B.
+- Source/temporary collisions, every even integer destination, v31, input aliases and accumulator wraparound.
+- e8/e16/e32/e64, four tail/mask policies and zero/one/full vl; canonical mf4 cases also scan every vl.
+- Layout immediates, signed saturation boundaries and all eight initial vcsr values.
+- Sparse valid/invalid masks, compressed reconstruction and source/mask aliases.
+- HP/FP NaN, Inf, DAZ, zero signs, rounding and exact sticky fflags while preserving frm.
+- Per-instruction CSR boundaries in mixed m1/mf4/SP/HP/FP/layout sequences, not just the final restored state.
+- Nonzero-vstart, unsupported LMUL/vill and invalid family/mode rejections, resumed only from the intended trap.
 
-```sh
-python3 verify/ime_rvv/run_verify.py --native --cc gcc \
-  --integer-only --build-dir /tmp/ime-rvv-a100
-```
+C references remain separate from production lowering: integer/nibble loops,
+sparse reconstruction by bit order, five-limb HP exact accumulation, and FP
+normalized 47-bit alignment. Literal fixtures and independent Python/C checks
+pin their boundary behavior; host floating-point approximations are not the
+numerical oracle.
 
-Arrange A100 affinity using the board's existing launch procedure. The program
-reports its CPU and requires `vlenb=128`; the caller must ensure it remains on
-A100. The native mode links both original IME and translated RVV wrappers and
-compares each with the same independent reference and full-state checks.
-The integer-only run uses 58,080 wrapper executions (29,040 paired cases), covering
-all twenty integer forms and three dependent sequences. It is restricted to full
-vl, LMUL=1 and zero vstart, with e8/e16/e32/e64 and all tail/mask policies.
-All eight initial vcsr values are covered. Negative configuration tests remain
-in the QEMU mode.
+Canaries bound the deepest expansion frame, and static control-flow checks run
+before compilation. The Int8 dispatch header is released before entering either
+m1 or mf4 body, so depths do not add. Sparse/HP use 1744/1376 B; FP uses
+2720/2848 B. Large canary offsets use computed addresses. Borrowed HP ft0..ft2
+are included in complete FPR checks.
 
-Without `--integer-only`, the native suite includes layout operations.
-On the tested A100, the native overlapping
-`smt.vpack.vv v0,v0,v1,0` raises SIGILL. This is a known hardware boundary of the
-broader native comparison, not a successful native layout validation. The full
-130,050-case translated QEMU suite still includes layout and overlap contracts.
+## A100 execution modes
 
-The native mode requires real A100 IME support. Merely compiling it is not a
-native pass. The generated `input.s`, `translated.s`, `native.s`, `cases.h` and
-ELF are retained in the build directory for inspection.
-
-## A100 translated-oracle comparison
+Arrange A100 affinity using the board's launch procedure; the program reports
+its CPU and requires vlenb=128.
 
 ```sh
+# Translated RVV against the independent C reference; no native IME linked.
 python3 verify/ime_rvv/run_verify.py --linux --cc gcc \
-  --build-dir /tmp/ime-rvv-a100-oracle
+  --float-format fp16 --build-dir /tmp/ime-rvv-oracle
+
+# Native and translated integer forms against the same reference.
+python3 verify/ime_rvv/run_verify.py --native --cc gcc \
+  --integer-only --build-dir /tmp/ime-rvv-native-integer
 ```
 
-With the same A100 launch/affinity procedure, this executes 109,980 supported
-positive configurations using only translated RVV and the independent C oracle.
-It includes all integer/layout forms, overlaps, zero/one/full vl, every policy,
-and all eight vcsr values. Native IME instructions are not linked in this mode;
-it validates the software contract on A100 without asserting native behavior
-for the known layout boundary or short vl. Rejection cases remain in QEMU.
-`case-counts.json` records the exact expected counts for each execution mode.
+`--native` requires a vendor compiler supporting xsmtvdotii and actual A100 IME.
+The broader suite contains software destination/source overlaps that trap
+natively, so it is not the recommended full native comparison. Source-format
+declarations must match the machine; available evidence does not establish a
+safe native BF16 selection interface.
 
-A three-pack dependency sequence covers independent expansion boundaries with
-changing chunk sizes. A host test also checks that translating adjacent pack
-instructions together produces the same code as independent translation,
-apart from fresh labels, including an intervening native RVV instruction.
+For native legality and direct production-sequence comparisons use the
+[validation tools](../ime_legality/README.md). Keep native-format comparisons
+separate from target-RVV checks of the BF16 software candidate.
+
+## Artifacts and interpretation
+
+The build directory retains `input.s`, `translated.s`, `native.s`, `cases.h`,
+`case-counts.json`, the ELF and runner output. Native mode links original IME;
+Linux oracle mode does not. QEMU checks the software contract; direct A100
+comparison checks the measured hardware behavior. None is a throughput claim.
+
+[IME_RVV.md](../../docs/IME_RVV.md) defines the current input and state contract.
+Historical board-level raw results are archived separately and are not part of
+the source distribution. A checkout alone does not establish completed
+target-hardware validation. Use a new build directory for each run and retain
+its inputs, outputs, source hashes and tool versions.

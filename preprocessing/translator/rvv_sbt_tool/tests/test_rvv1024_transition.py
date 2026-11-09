@@ -239,7 +239,8 @@ def test_vadd_packs_raw_32b_offsets_before_writing_back():
     assert "vadd.vv    v8, v9, v10" in output
     assert output.index("vle8.v  v9") < output.index("vadd.vv    v8, v9, v10")
     assert output.index("vle8.v  v10") < output.index("vadd.vv    v8, v9, v10")
-    assert "源 CSR.vstart = 0" in output
+    assert re.search(r'ld\s+(\w+),\s*0\(\w+\).*CSR.vstart\n\s*beqz\s+\1,', output)
+    assert '源 CSR.vstart = 0' not in output
 
 
 def test_source_config_and_vlenb_csr_keep_rvv256_semantics():
@@ -545,7 +546,8 @@ def test_scalar_result_t6_is_delayed_until_after_state_postamble(
     native_index = native_match.start()
 
     assert output.index("源 CSR.vcsr") < native_index
-    assert output.index("源 CSR.vstart = 0") < native_index
+    assert output.index('Guarded zero source vstart remains zero') < native_index
+    assert '源 CSR.vstart = 0' not in output
     # wrapper 把 t6 识别为语义输出，不能在尾部 reload 旧值覆盖新结果。
     restore_tail = output[output.index("# 恢复 RVV 翻译块现场"):]
     assert "ld      t6," not in restore_tail

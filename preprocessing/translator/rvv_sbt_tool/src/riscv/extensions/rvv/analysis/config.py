@@ -89,10 +89,8 @@ class StateTracker:
             return False
 
         # 解析 vsetvli/vsetivli/vsetvl 指令
-        if insn.opcode == 'vsetvli':
-            self._parse_vsetvli(insn)
-        elif insn.opcode == 'vsetivli':
-            self._parse_vsetivli(insn)
+        if insn.opcode in ('vsetvli', 'vsetivli'):
+            self._parse_literal_vtype(insn)
         elif insn.opcode == 'vsetvl':
             self._parse_vsetvl(insn)
         else:
@@ -101,46 +99,13 @@ class StateTracker:
         self.config_str = insn.op_str
         return True
 
-    def _parse_vsetvli(self, insn: RVInstruction) -> None:
-        """
-        解析 vsetvli 指令
-
-        格式: vsetvli rd, rs1, e64, m4, ta, ma
-              vsetvli a5, a0, e64, m4, ta, ma
-              vsetvli a6, zero, e64, m4, ta, ma
-        """
+    def _parse_literal_vtype(self, insn: RVInstruction) -> None:
+        """解析 vsetvli/vsetivli 的字面 vtype 字段。"""
         operands = insn.operands
         if len(operands) < 3:
             return
 
         # 解析 SEW (如 e64 -> 64)
-        for op in operands:
-            if op.startswith('e') and op[1:].isdigit():
-                self.sew = int(op[1:])
-
-        self._update_lmul_from_operands(operands)
-
-        # tail policy:
-        # - `ta` -> agnostic -> 1
-        # - `tu` -> undisturbed -> 0
-        self.vta = 1 if 'ta' in operands else 0
-
-        # mask policy:
-        # - `ma` -> agnostic -> 1
-        # - `mu` -> undisturbed -> 0
-        self.vma = 1 if 'ma' in operands else 0
-
-    def _parse_vsetivli(self, insn: RVInstruction) -> None:
-        """
-        解析 vsetivli 指令 (立即数版本)
-
-        格式: vsetivli zero, 0x1, e64, m1, ta, ma
-        """
-        operands = insn.operands
-        if len(operands) < 3:
-            return
-
-        # 解析 SEW
         for op in operands:
             if op.startswith('e') and op[1:].isdigit():
                 self.sew = int(op[1:])
@@ -219,35 +184,14 @@ class StateTracker:
         - bit 6: vta (vector tail agnostic)
         - bit 7: vma (vector mask agnostic)
 
-        SEW 编码: e8=0, e16=1, e32=2, e64=3, e128=4, e256=5, e512=6, e1024=7
+        SEW 编码: e8=0, e16=1, e32=2, e64=3（当前 ELEN=64）
         LMUL 编码: m1=0, m2=1, m4=2, m8=3, mf8=5, mf4=6, mf2=7
 
         :return: vtype CSR 值
         """
-        # SEW 编码 (bits 5-3)
-        sew_to_vsew = {8: 0, 16: 1, 32: 2, 64: 3, 128: 4, 256: 5, 512: 6, 1024: 7}
-        vsew = sew_to_vsew.get(self.sew, 0)
-
-        # LMUL 编码 (bits 2-0)
-        # 先将 lmul 转换为字符串再编码
-        lmul_str = ""
-        if self.lmul == 1.0:
-            lmul_str = "1"
-        elif self.lmul == 2.0:
-            lmul_str = "2"
-        elif self.lmul == 4.0:
-            lmul_str = "4"
-        elif self.lmul == 8.0:
-            lmul_str = "8"
-        elif self.lmul == 0.5:
-            lmul_str = "f2"
-        elif self.lmul == 0.25:
-            lmul_str = "f4"
-        elif self.lmul == 0.125:
-            lmul_str = "f8"
-
-        lmul_to_vlmul = {"1": 0, "2": 1, "4": 2, "8": 3, "f8": 5, "f4": 6, "f2": 7}
-        vlmul = lmul_to_vlmul.get(lmul_str, 0)
+        vsew = {8: 0, 16: 1, 32: 2, 64: 3}[self.sew]
+        vlmul = {"m1": 0, "m2": 1, "m4": 2, "m8": 3,
+                 "mf8": 5, "mf4": 6, "mf2": 7}[LMUL_TOKENS[self.lmul]]
 
         # 按 RVV 1.0 规定的真实位布局组合 vtype。
         #

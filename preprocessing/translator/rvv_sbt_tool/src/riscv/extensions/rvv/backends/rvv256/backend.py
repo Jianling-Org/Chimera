@@ -5,7 +5,6 @@ from __future__ import annotations
 from riscv.extensions.rvv.translation.contracts import BackendProfile
 from riscv.extensions.rvv.runtime.geometry import (
     RVV1024_TO_RVV256_GEOMETRY,
-    TranslationGeometry,
     geometry_for_direction,
 )
 from riscv.extensions.rvv.backends.rvv256.specs import build_rvv256_registry
@@ -25,24 +24,20 @@ def make_rvv256_profile(
     *,
     wide_lmul: bool = True,
     source_vlenb: int | None = None,
-    geometry: TranslationGeometry | None = None,
 ) -> BackendProfile:
     """构造 1024→256 profile，并验证方向几何已登记。
 
     ``source_vlenb`` 是兼容旧签名的参数；方向校验发生在 profile 构造期，
     因此 ``rvv_sbt_rvv.py`` 各入口传入非法 ``--vlenb``（例如 64/256）会
     在生成任何汇编之前被拒绝，而不是静默产出与状态槽布局矛盾的代码。
-    ``geometry`` 允许显式传入，但必须与已登记方向一致。
     """
 
-    resolved = geometry or RVV1024_TO_RVV256_GEOMETRY
+    resolved = RVV1024_TO_RVV256_GEOMETRY
     if source_vlenb is not None:
         # 经由白名单解析方向，未登记的组合立即失败。
         resolved = geometry_for_direction(
             source_vlenb, RVV1024_TO_RVV256_GEOMETRY.target_vlenb
         )
-    elif geometry is not None:
-        geometry_for_direction(geometry.source_vlenb, geometry.target_vlenb)
     return BackendProfile(
         name="rvv256-wide" if wide_lmul else "rvv256-conservative",
         source_vlenb=resolved.source_vlenb,

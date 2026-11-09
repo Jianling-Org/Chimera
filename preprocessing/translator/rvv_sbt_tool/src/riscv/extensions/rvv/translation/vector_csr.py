@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from riscv.frontend.literals import parse_integer_literal
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
 from riscv.extensions.rvv.translation.contracts import InstructionValidationError
 from riscv.registers import normalize_gpr_name
@@ -41,16 +42,12 @@ _CSR_FORMS = {
 
 
 def normalize_csr_operand(csr: Any) -> str:
-    """Normalize names, hexadecimal CSR addresses, and decimal addresses."""
+    """Normalize names and assembler integer CSR addresses."""
     text = str(csr).strip().lower()
     try:
-        if text.startswith("0x"):
-            return f"0x{int(text, 16):03x}"
-        if text.isdigit():
-            return f"0x{int(text, 10):03x}"
+        return f"0x{parse_integer_literal(text):03x}"
     except ValueError:
-        pass
-    return text
+        return text
 
 
 def is_vector_csr(csr: Any) -> bool:
@@ -84,7 +81,7 @@ def _build_vector_csr_lines(context) -> list[str]:
         text = str(insn.operands[source_index]).strip()
         if immediate:
             try:
-                source = int(text, 0)
+                source = parse_integer_literal(text)
             except ValueError as exc:
                 raise InstructionValidationError(insn, f"CSR zimm must be an integer: {text}") from exc
             if not 0 <= source <= 31:
@@ -102,8 +99,9 @@ def _build_vector_csr_lines(context) -> list[str]:
         return []
 
     temps = context.temp_register_allocator
-    addr = temps.alloc_gpr()
-    raw = temps.alloc_gpr()
+    if name != "vlenb":
+        addr = temps.alloc_gpr()
+        raw = temps.alloc_gpr()
     old = temps.alloc_gpr()
     lines = [f"    # {insn.opcode}: simulated CSR.{name}"]
     if name == "vlenb":

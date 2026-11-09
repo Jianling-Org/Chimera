@@ -65,8 +65,3 @@ def test_extension_classification_does_not_depend_on_backend_support():
     assert 'is_vector' not in instruction.__dataclass_fields__
     config = AsmParser().parse_string('vsetvl a0, a1, a2')[0]
     assert is_config_instruction(config)
-
-
-def test_old_implementation_directories_are_removed():
-    for name in ('core', 'models', 'backends'):
-        assert not (ROOT / name).exists()

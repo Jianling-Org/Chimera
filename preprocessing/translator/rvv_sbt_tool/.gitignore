@@ -59,6 +59,8 @@ output/
 qemu/
 
 verify/**/*.s
+verify/**/results/
+verify/ime_q3_gemm/*-results/
 
 # OpenBLAS demo assets
 !openblas-function/openblas_build_rvv/

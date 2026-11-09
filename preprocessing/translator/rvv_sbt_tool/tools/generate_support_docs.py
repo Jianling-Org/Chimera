@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 from pathlib import Path
 import sys
-import tempfile
+import uuid
 
 
 TOOL_ROOT = Path(__file__).resolve().parents[1]
@@ -163,9 +164,9 @@ def render() -> str:
         note=(
             "源语义 VLEN=1024，目标 VLEN=256。表中 mask 按“默认宽 profile / "
             "`--conservative`”排列；具体寄存器组形状仍由纯 validator 与 planner 检查。"
-            "`vle8ff.v` 使用单次目标操作，在合法源状态下仅支持 "
-            "`VL <= min(VLMAX, 256)`；超容量在 guest 访存前拒绝。"
-            "运行期限制与审查修复状态见 `CODE_REVIEW_MERGED.md`。"
+            "`vle8ff.v` 首块最多加载32字节，后续块屏蔽目标元素0并最多加载31个新字节，"
+            "保持跨块 FOF 异常语义；合法源 VL 无256元素上限。"
+            "运行时状态与支持边界见 `STATE_ABI.md`。"
         ),
     )
     _render_registry(
@@ -192,19 +193,22 @@ def _write_atomic(path: Path, content: str) -> None:
     """同目录临时文件写完并 fsync 后原子替换。"""
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", dir=path.parent, text=True
-    )
-    temporary = Path(temporary_name)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+        if path.exists():
+            os.fchmod(descriptor, stat.S_IMODE(path.stat().st_mode))
+        stream = os.fdopen(descriptor, "w", encoding="utf-8", newline="\n")
+        descriptor = None
+        with stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        if descriptor is not None:
+            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:

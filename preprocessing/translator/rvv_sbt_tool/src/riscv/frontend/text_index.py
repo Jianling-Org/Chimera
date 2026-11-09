@@ -13,11 +13,12 @@ from bisect import bisect_right
 import re
 from typing import Iterable, Optional
 
+from riscv.frontend.literals import parse_integer_literal
 from riscv.frontend.model import PLTTarget, RVFunction, RVInstruction, RVProgram
 from riscv.registers import normalize_gpr_name
 
 
-_CONDITIONAL_BRANCH_OPS = {
+CONDITIONAL_BRANCH_OPS = {
     "beq",
     "bne",
     "blt",
@@ -30,6 +31,7 @@ _CONDITIONAL_BRANCH_OPS = {
     "bgez",
     "blez",
     "bgtz",
+    "bgt", "ble", "bgtu", "bleu", "c.beqz", "c.bnez",
 }
 
 
@@ -80,10 +82,10 @@ class TextProgramIndex:
         for function in functions:
             for instruction in function.instructions:
                 function_by_instruction[instruction.address] = function
-                if instruction.label:
-                    label_to_address[instruction.label] = instruction.address
-                    if instruction.label.isdigit():
-                        numeric_label_addresses.setdefault(instruction.label, []).append(
+                for label in instruction.labels:
+                    label_to_address.setdefault(label, instruction.address)
+                    if label.isdigit():
+                        numeric_label_addresses.setdefault(label, []).append(
                             instruction.address
                         )
 
@@ -146,7 +148,7 @@ class TextProgramIndex:
                     base, offset_text = operands[1:]
                 elif len(operands) <= 2:
                     target = operands[-1]
-                    match = re.fullmatch(r"(-?(?:0x[0-9a-fA-F]+|[0-9]+))?\((\w+)\)", target)
+                    match = re.fullmatch(r"([+-]?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+))?\((\w+)\)", target)
                     base = match.group(2) if match else target
                     offset_text = (match.group(1) or "0") if match else "0"
                 else:
@@ -156,11 +158,8 @@ class TextProgramIndex:
                         or base_reg != normalize_gpr_name(previous.operands[0])):
                     continue
                 try:
-                    # Match objdump's hexadecimal AUIPC immediate convention.
-                    upper = (int(str(previous.operands[1]), 16) & 0xfffff) << 12
-                    if upper & 0x80000000:
-                        upper -= 0x100000000
-                    offset = int(offset_text, 0)
+                    upper = self.auipc_displacement(previous)
+                    offset = parse_integer_literal(offset_text)
                 except ValueError:
                     continue
                 if not -2048 <= offset <= 2047:
@@ -169,6 +168,14 @@ class TextProgramIndex:
                 if address in targets:
                     candidates[insn.address] = targets[address]
         return candidates
+
+    @staticmethod
+    def auipc_displacement(instruction: RVInstruction) -> int:
+        """Decode the source-specific immediate and sign-extend the U-immediate."""
+        token = str(instruction.operands[1])
+        immediate = int(token, 16) if instruction.raw_bytes_hex else parse_integer_literal(token)
+        value = (immediate & 0xfffff) << 12
+        return value - 0x100000000 if value & 0x80000000 else value
 
     @staticmethod
     def _plt_got_address(stub: RVFunction) -> int | None:
@@ -185,7 +192,7 @@ class TextProgramIndex:
         base = normalize_gpr_name(upper.operands[0])
         loaded = normalize_gpr_name(load.operands[0])
         memory = re.fullmatch(
-            r"(-?(?:0x[0-9a-fA-F]+|[0-9]+))?\((\w+)\)", str(load.operands[1])
+            r"([+-]?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+))?\((\w+)\)", str(load.operands[1])
         )
         jump_memory = re.fullmatch(r"(?:0|0x0)?\((\w+)\)", str(jump.operands[1]))
         jump_base = jump_memory.group(1) if jump_memory else str(jump.operands[1])
@@ -195,10 +202,8 @@ class TextProgramIndex:
                 or normalize_gpr_name(jump_base) != loaded):
             return None
         try:
-            displacement = (int(str(upper.operands[1]), 16) & 0xfffff) << 12
-            if displacement & 0x80000000:
-                displacement -= 0x100000000
-            offset = int(memory.group(1) or "0", 0)
+            displacement = TextProgramIndex.auipc_displacement(upper)
+            offset = parse_integer_literal(memory.group(1) or "0")
         except ValueError:
             return None
         if not -2048 <= offset <= 2047:
@@ -262,7 +267,10 @@ class TextProgramIndex:
         # 字段时才采用 objdump 语义，避免改变片段模式的操作数解释。
         if instruction.raw_bytes_hex and re.fullmatch(r"[0-9a-fA-F]+", operand):
             return int(operand, 16)
-        return self.parse_integer(operand)
+        try:
+            return parse_integer_literal(operand)
+        except ValueError:
+            return None
 
     def _resolve_name(
         self,
@@ -301,13 +309,13 @@ class TextProgramIndex:
         """返回直接控制流指令的目标操作数位置。"""
 
         opcode = instruction.opcode.lower()
-        if opcode in {"j", "call", "tail"}:
+        if opcode in {"j", "tail"}:
             return 0 if instruction.operands else None
-        if opcode == "jal":
+        if opcode in {"jal", "call"}:
             return len(instruction.operands) - 1 if instruction.operands else None
-        if opcode in {"beqz", "bnez", "bltz", "bgez", "blez", "bgtz"}:
+        if opcode in {"beqz", "bnez", "bltz", "bgez", "blez", "bgtz", "c.beqz", "c.bnez"}:
             return 1 if len(instruction.operands) > 1 else None
-        if opcode in _CONDITIONAL_BRANCH_OPS:
+        if opcode in CONDITIONAL_BRANCH_OPS:
             return 2 if len(instruction.operands) > 2 else None
         return None
 
@@ -333,9 +341,9 @@ class TextProgramIndex:
         """判断指令是否写回返回地址，因而具有调用语义。"""
 
         opcode = instruction.opcode.lower()
-        if opcode in {"call"}:
+        if opcode == "c.jalr":
             return True
-        if opcode == "jal":
+        if opcode in {"jal", "call"}:
             if len(instruction.operands) <= 1:
                 return True
             return str(instruction.operands[0]).strip().lower() not in {"x0", "zero"}
@@ -345,18 +353,6 @@ class TextProgramIndex:
             return str(instruction.operands[0]).strip().lower() not in {"x0", "zero"}
         return False
 
-    @staticmethod
-    def is_tail_call(instruction: RVInstruction) -> bool:
-        """判断伪指令 ``tail`` 或 ``jal x0`` 是否代表尾调用。"""
-
-        opcode = instruction.opcode.lower()
-        if opcode == "tail":
-            return True
-        return (
-            opcode == "jal"
-            and len(instruction.operands) > 1
-            and str(instruction.operands[0]).strip().lower() in {"x0", "zero"}
-        )
 
 
-__all__ = ["TextProgramIndex"]
+__all__ = ["CONDITIONAL_BRANCH_OPS", "TextProgramIndex"]

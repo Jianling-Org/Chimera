@@ -1,8 +1,8 @@
 # `tests/` 说明
 
-`tests/` 负责做**结构化测试**，目标是尽快发现解析、状态追踪、分发和代码生成层面的回归。
+`tests/` 保存解析、状态追踪、分发和代码生成的自动化回归，以及小范围的执行差分用例。
 
-目标机上的运行与数值验证见 [`../verify/README.md`](../verify/README.md)。
+测试通过不等于完整的语义证明。执行用例需要对应工具链，缺少工具时会明确跳过；验证方法和证据边界见 [`../verify/README.md`](../verify/README.md)。
 
 ## 注意事项
 
@@ -31,10 +31,8 @@ python3 -m pytest tests/test_rvv256.py::TestClass::test_method -q
 
 ## fixture 布局
 
-`tests/fixtures/` 现在按来源分层：
-
-- `tests/fixtures/obj/`：原始 `.o`
-- `tests/fixtures/objdump/`：`llvm-objdump -d` 生成的文本 fixture
+源码分发保留 `tests/fixtures/objdump/` 中的反汇编文本 fixture。原始 `.o`
+由 `generate_fixtures.py` 从经过指纹校验的 OpenBLAS 归档提取到用户缓存，不随源码分发。
 
 命名约定：
 
@@ -60,7 +58,7 @@ python3 tests/generate_fixtures.py generate --case saxpy_k
 
 ```bash
 python3 tests/generate_fixtures.py generate \
-  --input tests/fixtures/obj/your_kernel.o \
+  --input /path/to/kernel.o \
   --output tests/fixtures/objdump/your_kernel.objdump.s
 ```
 
@@ -103,6 +101,13 @@ python3 tests/generate_fixtures.py generate \
 保留 vlmul）都在场；两个后端的解码序列仅因源 VLENB 一行不同；两个
 config handler 都引用同一共享实现。
 
+### `test_ime_rvv.py`
+
+覆盖 A100 IME 入口的 46 种形式、Int8 m1/mf4、显式浮点格式、寄存器/帧保存恢复、
+拒绝路径与严格 1:N 独立展开。执行集成项另通过 QEMU 与独立 C 模型比较完整状态。
+这些检查不自动证明原生 A100 等价，BF16 仍是软件候选；原生比较方法与板级复现工具见
+[`../verify/ime_legality/README.md`](../verify/ime_legality/README.md)。
+
 ### `test_integration.py`
 
 检查从“解析输入”到“生成单函数输出”的完整流程。
@@ -131,7 +136,7 @@ config handler 都引用同一共享实现。
 - 输入以**单函数 objdump 片段**为主
 - 主路径是 `TranslationPipeline.prepare()` 后调用 `emit_function()`（程序模式为 `emit_program()`；JAL 范围探测复用同一 `PreparedTranslation` 多轮发射）
 
-如果后续恢复多函数输入支持，`test_integration.py` 需要同步调整。
+多函数和程序级控制流由 `test_program_contract.py`、`test_cross_function_jumps.py` 等用例覆盖。
 
 ## fixtures
 
@@ -151,13 +156,10 @@ config handler 都引用同一共享实现。
 
 ## 如何补充新测试
 
-新增指令时，建议按两层补：
-
-1. 在对应后端的 `test_rvv256.py` / `test_rvv1024_*.py` 中补单条指令级测试
-2. 在 `test_integration.py` 中补真实样例或最小片段
+围绕尚未覆盖的行为选择最小用例，优先扩展已有测试，不为同一行为重复叠加单元、文本和集成矩阵。区分代码形状、接口合同和执行结果；期望值应来自明确合同或独立参考，不能从被测实现的输出反推。
 
 涉及翻译方向几何、LMUL 表或 vtype 解码的改动，必须同步
 `test_geometry.py` / `test_vtype_decode.py` 并通过
 `python3 tools/check_backend_quality.py`。
 
-如果你要验证“翻译后的程序在 Linux + QEMU 上是否算对”，不要把这类逻辑塞进 `tests/`，而应放到 `verify/`。
+小范围执行回归可以放在 `tests/`；可复用的验证入口放在 `verify/`。大型板级采集、优化候选和历史原始结果不随源码分发。

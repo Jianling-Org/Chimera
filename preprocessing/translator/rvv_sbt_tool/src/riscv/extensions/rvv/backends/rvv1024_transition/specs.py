@@ -1064,7 +1064,7 @@ def _resolve_lowering(seed: _Seed) -> TransitionLoweringMetadata:
             emitter=arithmetic_handler._emit_integer_reduction_vs,
         ),
     }
-    if seed.category == "memory-load" and seed.opcode != "vle8ff.v":
+    if seed.category == "memory-load":
         builder = partial(
             memory.build_unit_load_lines,
             eew=_MEMORY_EEW[seed.opcode],
@@ -1130,7 +1130,7 @@ def _resolve_lowering(seed: _Seed) -> TransitionLoweringMetadata:
             )
         (builder,) = matches
 
-    return TransitionLoweringMetadata(builder=builder)
+    return TransitionLoweringMetadata(builder=builder, validation_kind=seed.validation_kind)
 
 
 # 标量语义结果事实：SCALAR_RESULT_OPCODES 的第一个操作数是写入的 GPR 结果，

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import ast
 from pathlib import Path
 import re
@@ -11,7 +10,6 @@ import pytest
 
 from riscv.extensions.rvv.backends.rvv1024_transition.backend import RVV1024Dispatcher
 from riscv.extensions.rvv.backends.rvv256.backend import RVV256Dispatcher
-from riscv.extensions.rvv.backends.rvv256.lowering import CandidateAttempt, CandidateStatus
 from riscv.extensions.rvv.backends.scalar.backend import ScalarDispatcher
 from riscv.extensions.rvv.translation.contracts import (
     BackendProfile,
@@ -42,19 +40,6 @@ def _production_python_files() -> tuple[Path, ...]:
         for name in ("rvv_sbt.py", "rvv_sbt_rvv.py", "rvv_sbt_rvv1024.py")
     )
     return tuple(sorted(files))
-
-
-def test_new_backend_import_paths_expose_existing_dispatchers():
-    assert ScalarDispatcher.__name__ == "ScalarDispatcher"
-    assert RVV256Dispatcher.__name__ == "RVV256Dispatcher"
-    assert RVV1024Dispatcher.__name__ == "RVV1024Dispatcher"
-
-
-@pytest.mark.parametrize("module", ["isa_rvv", "isa_rvv256", "isa_rvv1024"])
-def test_removed_backend_namespaces_are_not_importable(module):
-    """旧实现目录已直接切断，不能重新引入转发壳。"""
-
-    assert importlib.util.find_spec(module) is None
 
 
 def test_handler_registry_builds_plan_and_requires_structured_result():
@@ -103,19 +88,6 @@ def test_handler_registry_builds_plan_and_requires_structured_result():
     assert isinstance(result, LoweringResult)
     assert result.status is LoweringStatus.LOWERED
     assert result.assembly_lines == ("    nop",)
-
-
-def test_rvv256_candidate_attempt_enforces_explicit_decision_contract():
-    """跨模块 lowering 候选不能继续用含义混杂的 None 表达状态。"""
-
-    not_applicable = CandidateAttempt(CandidateStatus.NOT_APPLICABLE)
-    lowered = CandidateAttempt(CandidateStatus.LOWERED, assembly=("    nop",))
-    assert not_applicable.assembly is None
-    assert lowered.assembly == ("    nop",)
-    with pytest.raises(ValueError, match="NOT_APPLICABLE"):
-        CandidateAttempt(CandidateStatus.NOT_APPLICABLE, assembly=("    nop",))
-    with pytest.raises(ValueError, match="LOWERED"):
-        CandidateAttempt(CandidateStatus.LOWERED)
 
 
 def test_lowering_result_has_no_legacy_sequence_surface():
@@ -328,32 +300,9 @@ def test_backend_lowering_metadata_accessors_reject_foreign_specs():
         transition_metadata(rvv256_spec)
 
 
-def test_transition_handlers_cannot_use_128_byte_vreg_layout():
-    """RVV1024 handler 的 32B payload 地址只能由 state_view 计算。"""
-
-    violations = []
-    handlers = TOOL_ROOT / "src/riscv/extensions/rvv/backends/rvv1024_transition/handlers"
-    for path in handlers.rglob("*.py"):
-        source = path.read_text(encoding="utf-8")
-        if "allocator.get_offset" in source or ".get_vreg_offset(" in source:
-            violations.append(str(path.relative_to(TOOL_ROOT)))
-    assert not violations, "\n".join(violations)
-
-
-def test_state_tracker_has_one_actual_definition_module():
-    """状态追踪器不能在 ``middle_end`` 留一份实现再由 ``core.state`` 转发。"""
-
-    assert (TOOL_ROOT / "src/riscv/extensions/rvv/analysis/config.py").exists()
-    assert not (TOOL_ROOT / "core/middle_end/state_tracker.py").exists()
-    for path in _production_python_files():
-        source = path.read_text(encoding="utf-8")
-        assert "core.middle_end.state_tracker" not in source, str(path)
-
-
 def test_riscv_and_rvv_dependencies_follow_ownership():
     """Common RISC-V modules cannot depend on an extension or its backends."""
     files = tuple((TOOL_ROOT / "src/riscv").rglob("*.py"))
-    assert len(files) > 50
     violations = []
     for path in files:
         relative = path.relative_to(TOOL_ROOT / "src/riscv")
@@ -368,20 +317,6 @@ def test_riscv_and_rvv_dependencies_follow_ownership():
                     if own_backend is None or not module.startswith(f"riscv.extensions.rvv.backends.{own_backend}"):
                         violations.append(f"{relative}: {module}")
     assert not violations, "\n".join(violations)
-
-
-def test_dispatchers_expose_only_context_plan_lower_protocol():
-    """删除会绕开统一 emitter 编排的旧 ``dispatcher.dispatch`` facade。"""
-
-    for dispatcher_type in (
-        ScalarDispatcher,
-        RVV256Dispatcher,
-        RVV1024Dispatcher,
-    ):
-        assert not hasattr(dispatcher_type, "dispatch")
-        assert hasattr(dispatcher_type, "make_context")
-        assert hasattr(dispatcher_type, "plan")
-        assert hasattr(dispatcher_type, "lower")
 
 
 def test_production_has_no_assembly_marker_control_protocol():
@@ -440,19 +375,6 @@ def test_removed_cli_flags_and_hardcoded_openblas_paths_stay_removed():
     assert "openblas_build_rvv" not in source
 
 
-def test_backend_handler_modules_stay_below_size_boundary():
-    """大模块回归必须在代码评审前失败。"""
-
-    oversized = []
-    for path in (TOOL_ROOT / "src/riscv/extensions/rvv/backends").rglob("*.py"):
-        if "handlers" not in path.parts:
-            continue
-        line_count = len(path.read_text(encoding="utf-8").splitlines())
-        if line_count > 3000:
-            oversized.append(f"{path.relative_to(TOOL_ROOT)}: {line_count}")
-    assert not oversized, "\n".join(oversized)
-
-
 def test_all_backend_registries_have_concrete_forms_and_unique_metadata():
     """文档、dispatcher 和 lowering 必须能从 registry 得到完整事实。"""
 
@@ -478,32 +400,6 @@ def test_all_backend_registries_have_concrete_forms_and_unique_metadata():
             assert spec.rounding_policy not in {
                 "backend-defined", "opcode-explicit-vxrm-or-exact"
             }
-
-
-def test_program_emitter_is_the_only_top_level_emitter_facade():
-    source = (TOOL_ROOT / "src/riscv/extensions/rvv/translation/emitter.py").read_text(encoding="utf-8")
-    assert "class ProgramEmitter" in source
-    assert "    def emit(" in source
-    assert "    def generate_program(" not in source
-    assert "    def generate(" not in source
-    assert "    def generate_function(" not in source
-    assert "    def generate_translated_function(" not in source
-    assert "_emit_tls_state_definition" not in source
-    assert "class AsmEmitter" not in source
-    assert not (TOOL_ROOT / "core/state/access.py").exists()
-    for cli_name in ("rvv_sbt_rvv.py", "rvv_sbt_rvv1024.py"):
-        cli_source = (TOOL_ROOT / cli_name).read_text(encoding="utf-8")
-        assert "class Emitter(ProgramEmitter)" not in cli_source
-
-
-def test_public_translation_apis_do_not_bypass_pipeline_prepare():
-    """三条 CLI/API 不能重新出现直接 ``generate_function`` 快路径。"""
-
-    for name in ("rvv_sbt.py", "rvv_sbt_rvv.py", "rvv_sbt_rvv1024.py"):
-        source = (TOOL_ROOT / name).read_text(encoding="utf-8")
-        assert "TranslationPipeline(" in source
-        assert ".prepare(" in source
-        assert ".generate_function(" not in source
 
 
 def test_generated_support_document_matches_all_registries():

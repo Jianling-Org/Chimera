@@ -3,17 +3,20 @@
 
 这不是把 RVV256 客体永久重写为另一份 RVV1024 程序。它生成的是迁移期间
 可从任意 ``branch_j_target_<offset>`` 进入的完整过渡实现：每条源 V 指令
-从紧凑 RVV256 state 读取、使用 RVV1024 临时寄存器执行、立即写回同一布局。
+立即把完整源状态提交到紧凑 RVV256 state。默认每个源 PC 只有一个独立
+检查和装载状态的入口，保持既有 offset-map ABI v1 接口。
 直接恢复、probe 和离开过渡区的跳转由目录外组件负责。
 """
 
 from __future__ import annotations
 
 import argparse
-import sys
 import os
-import tempfile
-
+import sys
+import traceback
+import uuid
+from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 # The public scripts also run directly from the bundled source tree.
@@ -107,14 +110,18 @@ def translate_function(
     raw: bool = False,
     tls_state: bool = True,
     state_base_mode: str = "initial-exec",
+    strict: bool = False,
 ) -> str:
-    """翻译单个 ``RVFunction``；无法确定入口 vtype 时生成安全 fallback。"""
+    """翻译单个函数；source_file 仅为兼容参数，strict 拒绝不完整输出。"""
     if not isinstance(function, RVFunction):
         raise TypeError("translate_function() 需要 RVFunction；片段请使用 translate()")
     profile = make_transition_profile(
         source_vlenb=source_vlenb,
         target_vlenb=target_vlenb,
     )
+
+    if strict:
+        profile = replace(profile, fallback_policy="raise")
 
     def run_preflight(prepared_program: RVProgram, prepared_analysis):
         prepared_function = prepared_program.functions[0]
@@ -169,8 +176,8 @@ def translate_program(
     state_base_mode: str = "initial-exec",
     runtime_vtype_guard: bool = True,
     stream: bool = False,
-):
-    """翻译完整 objdump 输入，并保持现有 offset-map/地址标签合同。"""
+) -> str | Iterator[str]:
+    """翻译完整 objdump。stream=True 时按块输出相同的汇编。"""
     if not isinstance(program, RVProgram):
         raise TypeError("translate_program() 需要 RVProgram；请先构造统一程序对象")
     profile = make_transition_profile(
@@ -214,6 +221,7 @@ def translate_program(
     )
     if not stream:
         return result
+
     def chunks():
         for index, line in enumerate(result):
             yield ("\n" if index else "") + line
@@ -297,25 +305,34 @@ def main() -> None:
     except Exception as exc:
         # 其他异常表示翻译器内部错误，仍不得在 -o 路径留下半成品。
         print(f"翻译器内部错误: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        traceback.print_exc()
+        raise SystemExit(1) from exc
 
     if args.output:
-        target = Path(args.output)
+        destination = Path(args.output)
         temporary = None
+        descriptor = None
         try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                    dir=target.parent, prefix=target.name + ".", delete=False) as output:
-                temporary = Path(output.name)
-                if isinstance(result, str):
-                    output.write(result)
-                else:
-                    output.writelines(result)
-            os.replace(temporary, target)
-        except Exception as exc:
+            candidate = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}")
+            descriptor = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            temporary = candidate
+            if destination.exists():
+                os.fchmod(descriptor, destination.stat().st_mode & 0o777)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                descriptor = None
+                output.writelines((result,) if isinstance(result, str) else result)
+            temporary.replace(destination)
+        except OSError as exc:
+            print(f"输出失败 {destination}: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        except (TransitionPreflightError, ValueError) as exc:
+            print(f"翻译失败: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-            print(f"翻译失败: {exc}", file=sys.stderr)
-            raise SystemExit(1)
         print(f"已翻译: {source_label} -> {args.output}")
     else:
         print(result)

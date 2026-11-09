@@ -23,6 +23,7 @@ class TransitionLoweringMetadata:
     """过渡后端 lowerer 的唯一结构化 builder 绑定。"""
 
     builder: AssemblyLineBuilder
+    validation_kind: str
 
 
 def lowering_metadata(spec: InstructionSpec) -> TransitionLoweringMetadata:

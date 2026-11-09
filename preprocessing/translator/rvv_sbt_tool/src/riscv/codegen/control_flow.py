@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from riscv.frontend.model import PLTTarget, ProgramStructure
 import re
-from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping
 from array import array
 from bisect import bisect_left
-from typing import Any, Callable
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from typing import Callable
+
+from riscv.frontend.literals import parse_integer_literal
+from riscv.frontend.model import (
+    CFGEdgeKind, CallEdge, CallEdgeKind, CallGraph, ControlFlowEdge,
+    PLTTarget, ProgramStructure, RVFunction, RVInstruction,
+)
+from riscv.frontend.text_index import TextProgramIndex
 from riscv.registers import CALL_CLOBBERED_FPRS, CALL_CLOBBERED_GPRS, normalize_gpr_name
-from riscv.frontend.model import CallEdge, CallEdgeKind, CallGraph
-from riscv.frontend.model import RVFunction, RVInstruction
 
 
 _QUERY_FP_START = len(CALL_CLOBBERED_GPRS) * 8
@@ -73,7 +77,7 @@ class ControlFlowEmitter:
     """集中实现程序标签、直接跳转、间接查表和 JAL 跳板。"""
 
     _mem_operand_pattern = re.compile(
-        r"^(?P<offset>[-+]?(?:0x[0-9a-fA-F]+|\d+))?"
+        r"^(?P<offset>[-+]?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|\d+))?"
         r"\((?P<base>[A-Za-z][A-Za-z0-9]*)\)$"
     )
 
@@ -139,11 +143,12 @@ class ControlFlowEmitter:
     ) -> dict[str, str]:
         label_map = {function.name: translated_name}
         for insn in function.instructions:
-            if not insn.label or insn.label == function.name:
-                continue
-            label_map[insn.label] = self.translated_local_label(
-                function.name, insn.label, insn.address
-            )
+            for label in insn.labels:
+                if label == function.name or label.isdigit():
+                    continue
+                label_map[label] = self.translated_local_label(
+                    function.name, label, insn.address
+                )
         return label_map
 
     @staticmethod
@@ -151,8 +156,8 @@ class ControlFlowEmitter:
         context: ControlFlowContext | None,
         function: RVFunction,
         insn: RVInstruction,
-    ) -> Any | None:
-        if context is None or context.structure is None:
+    ) -> ControlFlowEdge | None:
+        if context is None:
             return None
         function_analysis = context.structure.functions.get(function.start_addr)
         if function_analysis is None:
@@ -161,12 +166,11 @@ class ControlFlowEmitter:
             (
                 edge
                 for edge in function_analysis.cfg.edges_for_source(insn.address)
-                if edge.kind.value
-                in {
-                    "conditional-branch",
-                    "unconditional-jump",
-                    "direct-call",
-                    "tail-call",
+                if edge.kind in {
+                    CFGEdgeKind.CONDITIONAL_BRANCH,
+                    CFGEdgeKind.UNCONDITIONAL_JUMP,
+                    CFGEdgeKind.DIRECT_CALL,
+                    CFGEdgeKind.TAIL_CALL,
                 }
             ),
             None,
@@ -185,7 +189,7 @@ class ControlFlowEmitter:
         if insn.opcode != "j":
             return None
         edge = self._analysis_control_flow_edge(context, function, insn)
-        target_address = getattr(edge, "target_address", None)
+        target_address = edge.target_address if edge is not None else None
         if local_addresses is None:
             local_addresses = {item.address for item in function.instructions}
         if target_address not in local_addresses:
@@ -288,7 +292,7 @@ class ControlFlowEmitter:
         """只按 CFG/调用图证据重写直接控制流目标。"""
 
         rewritten: list[object] = []
-        target_index = self._direct_control_flow_target_index(insn)
+        target_index = TextProgramIndex.target_operand_index(insn)
         edge = (
             self._analysis_control_flow_edge(context, function, insn)
             if target_index is not None else None
@@ -318,14 +322,14 @@ class ControlFlowEmitter:
     def _map_control_flow_edge_target(
         *,
         insn: RVInstruction,
-        edge: object,
+        edge: ControlFlowEdge | None,
         context: ControlFlowContext | None,
         address_label_map: Mapping[int, str],
         function_address_map: dict[int, str],
     ) -> str | None:
         if edge is None:
             return None
-        target_address = getattr(edge, "target_address", None)
+        target_address = edge.target_address
         if target_address is None:
             return None
 
@@ -343,18 +347,6 @@ class ControlFlowEmitter:
         mapped = address_label_map.get(target_address)
         if mapped is not None:
             return mapped
-        return None
-
-    @staticmethod
-    def _direct_control_flow_target_index(insn: RVInstruction) -> int | None:
-        if insn.opcode in {"j", "call", "tail"}:
-            return 0 if insn.operands else None
-        if insn.opcode == "jal":
-            return len(insn.operands) - 1 if insn.operands else None
-        if insn.opcode in {"beqz", "bnez", "blez", "bgez", "bltz", "bgtz"}:
-            return 1
-        if insn.opcode in {"beq", "bne", "blt", "bge", "bltu", "bgeu"}:
-            return 2
         return None
 
     @staticmethod
@@ -380,7 +372,7 @@ class ControlFlowEmitter:
         active_long_jump_veneers: dict[str, tuple[str, str]],
         original_base_symbol: str,
     ) -> list[str] | None:
-        target_index = self._direct_control_flow_target_index(insn)
+        target_index = TextProgramIndex.target_operand_index(insn)
         if target_index is None or not operands:
             return None
         target_op = str(operands[target_index]).strip()
@@ -392,6 +384,7 @@ class ControlFlowEmitter:
                 return self._emit_plt_target_lookup(
                     insn, target_op, tail=insn.opcode != "call",
                     plt_target=candidate, original_base_symbol=original_base_symbol,
+                    link_register=str(operands[0]) if insn.opcode == "call" and len(operands) == 2 else "ra",
                 )
             if insn.opcode == "jal":
                 rd = str(operands[0]).strip() if len(operands) > 1 else "ra"
@@ -402,7 +395,8 @@ class ControlFlowEmitter:
                     )
 
         if insn.opcode == "call":
-            return [f"    call    {target_op}"]
+            prefix = f"{operands[0]}, " if len(operands) == 2 else ""
+            return [f"    call    {prefix}{target_op}"]
         if insn.opcode == "tail":
             return [f"    tail    {target_op}"]
         if insn.opcode == "j" or (
@@ -449,6 +443,7 @@ class ControlFlowEmitter:
     def _emit_plt_target_lookup(
         self, insn: RVInstruction, target: str, *, tail: bool,
         plt_target: PLTTarget | None, original_base_symbol: str,
+        link_register: str = "ra",
     ) -> list[str]:
         """Resolve a DSO GOT function address before selecting its code variant."""
         symbol = target.removesuffix("@plt")
@@ -462,7 +457,7 @@ class ControlFlowEmitter:
         lines.extend(self._emit_query_restore_registers(skip={"t1"}))
         lines.extend((
             f"    addi    sp, sp, {self._query_frame_size(extra_slots=1)}",
-            f"    jalr    {'x0' if tail else 'ra'}, 0(t1)",
+            f"    jalr    {'x0' if tail else link_register}, 0(t1)",
         ))
         return lines
 
@@ -532,7 +527,7 @@ class ControlFlowEmitter:
             return self._emit_auipc_with_original_base(
                 insn, operands, base_delta_symbol
             )
-        if insn.opcode in {"jalr", "jr", "ret"}:
+        if insn.opcode in {"jalr", "c.jalr", "jr", "ret"}:
             candidate = context.structure.plt_candidates.get(insn.address) if context else None
             return self._emit_indirect_jump_lookup(
                 insn, operands, plt_candidate=candidate,
@@ -550,10 +545,7 @@ class ControlFlowEmitter:
         rd = normalize_gpr_name(str(operands[0])) or str(operands[0])
         temp = "t1" if rd == "t0" else "t0"
         imm_str = str(operands[1]).strip()
-        imm = int(imm_str, 0 if imm_str.startswith("0x") else 16)
-        offset_32bit = (imm & 0xFFFFF) << 12
-        if offset_32bit & 0x80000000:
-            offset_32bit -= 0x100000000
+        offset_32bit = TextProgramIndex.auipc_displacement(insn)
         target_rel_addr = insn.address + offset_32bit
         if rd == "sp":
             # Commit SP only after the old stack has restored every temporary.
@@ -589,12 +581,21 @@ class ControlFlowEmitter:
         original_base_symbol: str = "",
         emit_indirect_sites: bool = False,
     ) -> list[str]:
-        parsed = self._parse_indirect_jump_operands(insn.opcode, operands)
+        try:
+            parsed = self._parse_indirect_jump_operands(insn.opcode.removeprefix("c."), operands)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid {insn.opcode} at {insn.address:#x}: {insn.op_str}: {exc}"
+            ) from exc
         if parsed is None:
-            return self.emit_scalar_instruction(insn, operands)
+            raise ValueError(f"Invalid {insn.opcode} operands at {insn.address:#x}: {insn.op_str}")
         rd, base_reg, offset = parsed
-        base_reg = normalize_gpr_name(base_reg) or base_reg
-        link_reg = normalize_gpr_name(rd) if rd else ("zero" if insn.opcode == "jr" else "ra")
+        base_reg = normalize_gpr_name(base_reg)
+        if base_reg is None:
+            raise ValueError(f"Invalid {insn.opcode} base register at {insn.address:#x}: {insn.op_str}")
+        link_reg = normalize_gpr_name(rd) if rd is not None else ("zero" if insn.opcode == "jr" else "ra")
+        if link_reg is None:
+            raise ValueError(f"Invalid {insn.opcode} link register at {insn.address:#x}: {insn.op_str}")
         no_link = link_reg == "zero"
         target_slot = _QUERY_EXTRA_START
         original_target_slot = target_slot + 8
@@ -635,8 +636,7 @@ class ControlFlowEmitter:
         lines.extend(self._emit_checked_query_call())
         if no_link:
             # A no-link jump cannot borrow a source GPR for the mapped target.
-            # Keep identity jumps exact and reject remaps with the source state
-            # restored, including RET's read-only ra.
+            # At a registered trap the Runtime reads the target from the frame.
             reject_label = f".Lchimera_indirect_reject_{insn.address:x}"
             lines.extend((
                 f"    ld      t0, {original_target_slot}(sp)",
@@ -644,22 +644,28 @@ class ControlFlowEmitter:
                 *self._emit_query_call_epilogue(extra_slots=extra_slots),
                 *self.emit_scalar_instruction(insn, operands),
                 f"{reject_label}:",
-                *([f"    sd      a0, {target_slot}(sp)", *self._emit_query_restore_registers()]
-                  if emit_indirect_sites else self._emit_query_call_epilogue(extra_slots=extra_slots)),
-                *([f".Lchimera_no_link_{insn.address:x}:"] if emit_indirect_sites else []),
-                "    # Unsupported no-link indirect target remap",
-                "    ebreak",
             ))
-            if emit_indirect_sites:
+            if not emit_indirect_sites:
                 lines.extend((
-                    '    .pushsection .data.rel.ro.chimera_no_link,"aw",@progbits',
-                    "    .balign 8",
-                    f"    .quad .Lchimera_no_link_{insn.address:x}",
-                    f"    .quad {frame_size}",
-                    f"    .quad {target_slot}",
-                    f"    .quad {insn.address}",
-                    "    .popsection",
+                    *self._emit_query_call_epilogue(extra_slots=extra_slots),
+                    "    # Unsupported no-link indirect target remap",
+                    "    ebreak",
                 ))
+                return lines
+            trap_label = f".Lchimera_no_link_{insn.address:x}"
+            lines.extend((
+                f"    sd      a0, {target_slot}(sp)",
+                *self._emit_query_restore_registers(),
+                f"{trap_label}:",
+                "    ebreak",
+                '    .pushsection .data.rel.ro.chimera_no_link,"aw",@progbits',
+                "    .balign 8",
+                f"    .quad {trap_label}",
+                f"    .quad {frame_size}",
+                f"    .quad {target_slot}",
+                f"    .quad {insn.address}",
+                "    .popsection",
+            ))
             return lines
         lines.append(f"    sd      a0, {target_slot}(sp)")
         jump_reg = link_reg
@@ -668,9 +674,7 @@ class ControlFlowEmitter:
         lines.extend(self._emit_query_restore_registers(skip={jump_reg}))
         lines.append(f"    ld      {jump_reg}, {target_slot}(sp)")
         lines.append(f"    addi    sp, sp, {frame_size}")
-        if insn.opcode == "jr":
-            lines.append(f"    jr      {jump_reg}")
-        elif rd:
+        if rd:
             lines.append(f"    jalr    {rd}, 0({jump_reg})")
         else:
             lines.append(f"    jalr    {jump_reg}")
@@ -680,8 +684,8 @@ class ControlFlowEmitter:
         self, opcode: str, operands: list[object]
     ) -> tuple[str | None, str, int] | None:
         string_ops = [str(operand).strip() for operand in operands]
-        if opcode == "ret" and not string_ops:
-            return "zero", "ra", 0
+        if opcode == "ret":
+            return ("zero", "ra", 0) if not string_ops else None
         if opcode == "jr":
             if len(string_ops) != 1:
                 return None
@@ -692,9 +696,9 @@ class ControlFlowEmitter:
             return (None, base_reg, offset) if base_reg is not None else None
         if len(string_ops) == 3:
             try:
-                return string_ops[0], string_ops[1], int(string_ops[2], 0)
-            except ValueError:
-                return None
+                return string_ops[0], string_ops[1], parse_integer_literal(string_ops[2])
+            except ValueError as exc:
+                raise ValueError(f"Invalid JALR offset: {string_ops[2]!r}") from exc
         if len(string_ops) == 2:
             base_reg, offset = self._parse_jump_target_operand(string_ops[1])
             return (
@@ -707,8 +711,14 @@ class ControlFlowEmitter:
     def _parse_jump_target_operand(self, operand: str) -> tuple[str | None, int]:
         match = self._mem_operand_pattern.match(operand)
         if not match:
+            if "(" in operand or ")" in operand:
+                raise ValueError(f"Invalid JALR target operand: {operand!r}")
             return operand, 0
-        return match.group("base"), int(match.group("offset") or "0", 0)
+        try:
+            offset = parse_integer_literal(match.group("offset") or "0")
+        except ValueError as exc:
+            raise ValueError(f"Invalid JALR offset in {operand!r}") from exc
+        return match.group("base"), offset
 
     def _emit_checked_query_call(self) -> list[str]:
         # The caller reserves one extra slot, reused for the result by JALR.

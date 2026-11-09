@@ -62,10 +62,6 @@ def test_dispatcher_init():
     assert 'vsetvli' in config
     assert 'vsetivli' in config
 
-    # 检查循环计数器是实例变量
-    assert hasattr(dispatcher, '_loop_counter')
-    assert dispatcher._loop_counter == 0
-
     # 检查 stride 32-bit 内存指令映射
     for opcode in (
         'vlse32.v', 'vsse32.v', 'vlseg2e32.v', 'vsseg2e32.v',

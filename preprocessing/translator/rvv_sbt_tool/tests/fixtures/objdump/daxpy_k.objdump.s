@@ -1,5 +1,5 @@
 
-/Users/choreaw/temp_experiment/daxpy_k.o:	file format elf64-littleriscv
+# daxpy_k.o: file format elf64-littleriscv
 
 Disassembly of section .text:
 

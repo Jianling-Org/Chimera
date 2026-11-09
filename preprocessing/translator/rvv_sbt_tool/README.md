@@ -1,15 +1,17 @@
 # RISC-V 静态二进制翻译器（SBT）
 
-将 RISC-V Vector Extension (RVV) 汇编片段做静态翻译，支持两种稳定输出模式和一个实验性过渡后端：
+将 RISC-V Vector Extension (RVV) 汇编片段做静态翻译，支持两种稳定输出模式和一个实验性过渡后端，另有一个 A100 IME 展开入口：
 
 - **标量模式**（`rvv_sbt.py`）：RVV → 标量 RV64G，通过 `simulated_cpu_state` 内存块模拟向量寄存器和 CSR
 - **256-bit RVV 模式**（`rvv_sbt_rvv.py`）：1024-bit RVV → 256-bit RVV，strip-mining 拆分为 256/SEW 元素块，保留向量指令风格
 - **RVV1024 过渡模式**（`rvv_sbt_rvv1024.py`）：RVV256 紧凑状态 → VLEN=1024 目标机，供迁移实验使用，尚不属于稳定后端
+- **IME 展开入口**（`ime_sbt_rvv.py`）：A100 IME（SpacemiT IME profile v0.6）符号汇编 → 原生 RVV1024；只接受预展开的符号 `.s`，不使用 `simulated_cpu_state`，也不生成 offset map
 
-状态块的 CSR 区域（0x1000-0x1030）在两条路径中保持兼容，但向量
+前三条路径的状态块 CSR 区域（0x1000-0x1030）保持兼容，但向量
 payload 的解释由翻译方向决定：1024→256 使用每个逻辑 vreg 128B 的布局，
 256→1024 使用 RVV256 每个物理 vreg 32B 的紧凑布局。翻译块从所属状态块
-读取并写回，不直接依赖另一条路径的状态符号。
+读取并写回，不直接依赖另一条路径的状态符号。IME 入口是另一套寄存器与
+栈帧模型，不与上述三条路径共用状态布局或验证结论。
 
 ## 项目结构
 
@@ -20,23 +22,26 @@ payload 的解释由翻译方向决定：1024→256 使用每个逻辑 vreg 128B
 ```text
 rvv_sbt_tool/
 ├── rvv_sbt.py / rvv_sbt_rvv.py / rvv_sbt_rvv1024.py
+├── ime_sbt_rvv.py             # A100 IME → 原生 RVV1024 展开入口
 ├── src/riscv/
 │   ├── frontend/              # 程序模型、输入解析、CFG 和调用图
 │   ├── codegen/               # 控制流重写与对象范围检查
 │   ├── registers.py           # RISC-V 寄存器名称与调用约定
-│   └── extensions/rvv/
-│       ├── instruction.py     # RVV 分类与 mask form
-│       ├── analysis/          # 配置模型、状态机与 vtype 数据流
-│       ├── translation/       # 准备、规格、分发、lowering 和块保护
-│       ├── runtime/           # 布局、方向几何、TLS 与输出契约
-│       └── backends/
-│           ├── scalar/        # 标量执行；后端内部共用支撑
-│           ├── rvv256/        # 规划与宽执行分离，各指令族独立
-│           └── rvv1024_transition/
-│               ├── operands.py / validation.py
-│               ├── execution.py / state_view.py
-│               ├── lowering.py / backend.py
-│               └── handlers/
+│   └── extensions/
+│       ├── rvv/
+│       │   ├── instruction.py # RVV 分类与 mask form
+│       │   ├── analysis/      # 配置模型、状态机与 vtype 数据流
+│       │   ├── translation/   # 准备、规格、分发、lowering 和块保护
+│       │   ├── runtime/       # 布局、方向几何、TLS 与输出契约
+│       │   └── backends/
+│       │       ├── scalar/    # 标量执行；后端内部共用支撑
+│       │       ├── rvv256/    # 规划与宽执行分离，各指令族独立
+│       │       └── rvv1024_transition/
+│       │           ├── operands.py / validation.py
+│       │           ├── execution.py / state_view.py
+│       │           ├── lowering.py / backend.py
+│       │           └── handlers/
+│       └── spacemit_ime/      # A100 IME 展开：translation/backend/rearrange/block
 ├── tests/
 ├── tools/
 ├── verify/
@@ -71,7 +76,7 @@ profile；旧标量入口仍保留旧 ABI。
 
 ## 文档导航
 
-长期设计、当前支持矩阵、状态 ABI、内部 CFG/vtype 分析和验证分层统一见 [`docs/README.md`](docs/README.md)。其中支持矩阵以当前 dispatcher 注册表为准，并明确区分“已注册”“形式受限”和“目标机语义已验证”；本 README 中的指令列表只作为快速入门。
+长期设计、当前支持矩阵、状态 ABI、内部 CFG/vtype 分析、IME 展开合同和验证分层统一见 [`docs/README.md`](docs/README.md)。其中支持矩阵以当前 dispatcher 注册表为准，并明确区分“已注册”“形式受限”和“目标机语义已验证”；本 README 中的指令列表只作为快速入门。
 
 ## 命令行用法
 
@@ -119,6 +124,22 @@ python3 rvv_sbt_rvv1024.py input.s lib_name -o output.s
 ```
 
 该模式仍是实验路径，目标机门禁和 reference/candidate 差分见 [`verify/README.md`](verify/README.md)。
+
+### IME 展开模式
+
+`ime_sbt_rvv.py` 把 A100 IME（SpacemiT IME profile v0.6）的**预展开符号汇编**
+展开为原生 RVV1024，源和目标都用 A100 向量寄存器布局。它不使用
+`simulated_cpu_state`，不生成 offset map，也不复用迁移查表 profile。
+
+```bash
+python3 ime_sbt_rvv.py kernel.s -o kernel_rvv.s
+python3 ime_sbt_rvv.py fp_kernel.s --float-format fp16 -o fp_kernel_rvv.s
+```
+
+它只接受一次指令一行的符号汇编：inline label 与常规汇编器指示符/重定位会被保留。
+未知 `smt.*`、其他 IME 族、无前缀旧写法、原始指令编码、宏/include/汇编条件以及
+objdump 输入都会被拒绝——需要先自行展开宏。完整合同、栈帧大小和已披露限制见
+[`docs/IME_RVV.md`](docs/IME_RVV.md)。
 
 ### 通用参数
 
@@ -248,6 +269,7 @@ python3 -m pytest tests/test_integration.py -q   # 标量模式集成测试
 python3 -m pytest tests/test_rvv256.py -q        # 256-bit 模式单元测试
 python3 -m pytest tests/test_rvv_state.py -q    # StateTracker / SimulatedStateLayout
 python3 -m pytest tests/test_init_vtype.py -q    # --init-vtype 参数测试
+python3 -m pytest tests/test_ime_rvv.py -q       # A100 IME 展开单元测试
 
 # 方向几何与共享 vtype 解码的单一权威合同
 python3 -m pytest tests/test_geometry.py tests/test_vtype_decode.py -q
@@ -256,7 +278,15 @@ python3 -m pytest tests/test_geometry.py tests/test_vtype_decode.py -q
 python3 tools/check_backend_quality.py
 ```
 
+`tests/` 包含结构回归和小范围执行差分。各后端的独立验证入口和证据等级见
+[`verify/README.md`](verify/README.md)。
+
 ## 已实现的 RVV 指令
+
+下表是各 RVV 后端的快速索引，**不是覆盖率事实**——当前支持范围以
+[`docs/SUPPORTED_INSTRUCTIONS.md`](docs/SUPPORTED_INSTRUCTIONS.md)（由 registry
+生成）为准。“已注册”“能生成汇编”和“目标机语义已验证”必须分开表述。
+IME 入口的指令清单见 [`docs/IME_RVV.md`](docs/IME_RVV.md)。
 
 ### 标量模式
 
@@ -297,11 +327,14 @@ python3 tools/check_backend_quality.py
 
 这里的指令列表是历史性的快速索引，不应当作当前覆盖率统计。当前 dispatcher 注册集合和各模式限制见 [`docs/SUPPORTED_INSTRUCTIONS.md`](docs/SUPPORTED_INSTRUCTIONS.md)。
 
-正向 `vle8ff.v` 使用32字节分块实现，在合法源 VL 范围内循环处理大 VL。
-限制：后续 chunk 的首元素 fault 会被目标硬件视为首元素异常，不能完整复现
-源指令的 fault-only-first 边界语义。入口执行源 `vstart=0` 和输入合法性检查。
+正向 `vle8ff.v` 首块最多加载 32 字节，后续块屏蔽目标元素 0，每块最多加载
+31 个新字节。硬件 FOF 缩短的 VL 扣除屏蔽前缀后写回模拟状态。合法源 VL 无
+256 元素上限，入口仍检查源 `vstart=0` 和输入合法性。
 
-程序模式的无链接间接跳转保留完整源寄存器；精确 trap PC 和 no-link ABI表由配对Runtime分派，缺少匹配条目时安全拒绝。当前实现和状态约束见 [Runtime ABI](../../../docs/developer/abi/runtime-v1.md)、[自动迁移状态机](../../../docs/architecture/automigration.md) 与 [状态 ABI](docs/STATE_ABI.md)。仅生成trap不能视为迁移成功。
+程序模式的无链接间接跳转保留源寄存器。需要改址时，配对 Runtime 按
+no-link 表中的精确 trap PC 和栈帧信息继续分派。缺少匹配条目时拒绝改址。
+实现约束见 [Runtime ABI](../../../docs/developer/abi/runtime-v1.md)、
+[自动迁移状态机](../../../docs/architecture/automigration.md) 与 [状态 ABI](docs/STATE_ABI.md)。
 
 三个后端都执行声明的 `VStartPolicy`：`REQUIRE_ZERO` 在数据访存及提交前
 拒绝非零源 `vstart`，CSR/config 可以清零恢复；正向 `vmacc.vx` 保留已实现的

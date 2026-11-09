@@ -38,7 +38,8 @@ def parse_source(source: str) -> tuple[RVProgram, tuple[SourceLine, ...]]:
         code = original.split("#", 1)[0].strip()
         if ";" in code or "/*" in code or "*/" in code or "\\" in code:
             raise ValueError(f"line {number}: use one decoded instruction per line")
-        if AsmParser.OBJDUMP_PATTERN.match(code) or AsmParser.OBJDUMP_LABEL_PATTERN.match(code):
+        if (AsmParser.OBJDUMP_LABEL_PATTERN.match(code)
+                or re.match(r"^[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{4}|[0-9a-fA-F]{8})\s", code)):
             raise ValueError("IME native entry accepts symbolic assembly, not objdump")
         prefix = ""
         while match := _LABEL.match(code):
@@ -46,6 +47,8 @@ def parse_source(source: str) -> tuple[RVProgram, tuple[SourceLine, ...]]:
             prefix += f"{label}:\n"
             normalized.append(f"{label}:")
             code = code[match.end():].strip()
+        if code.startswith(("Disassembly of section", "file format")):
+            raise ValueError("IME native entry accepts symbolic assembly, not objdump")
         if code.startswith("."):
             directive = code.split()[0]
             if (directive in _ENCODING_DIRECTIVES | _EXPANSION_DIRECTIVES
@@ -77,11 +80,11 @@ def parse_source(source: str) -> tuple[RVProgram, tuple[SourceLine, ...]]:
     return program, tuple(lines)
 
 
-def preflight(program, _analysis):
+def preflight(program, _analysis, *, float_format=None):
     plans = []
     for instruction in program.instructions:
         if instruction.opcode.startswith("smt."):
-            context = NativeContext(instruction, lambda _name: "")
+            context = NativeContext(instruction, lambda _name: "", float_format=float_format)
             plans.append(REGISTRY.plan(context))
     return tuple(plans)
 
@@ -114,10 +117,13 @@ class NativeAssemblyEmitter:
         return "".join(output)
 
 
-def translate_assembly(source: str) -> str:
+def translate_assembly(source: str, *, float_format: str | None = None) -> str:
+    if float_format not in {None, "fp16", "bf16"}:
+        raise ValueError("float_format must be fp16 or bf16")
     program, lines = parse_source(source)
     emitter = NativeAssemblyEmitter(source, lines)
-    pipeline = TranslationPipeline(emitter, preflight_planner=preflight)
+    pipeline = TranslationPipeline(emitter, preflight_planner=lambda program, analysis: preflight(
+        program, analysis, float_format=float_format))
     prepared = pipeline.prepare(program, backend_profile=PROFILE)
     return pipeline.emit_function(
         prepared, state_factory=lambda: None, allocator_factory=lambda: None,

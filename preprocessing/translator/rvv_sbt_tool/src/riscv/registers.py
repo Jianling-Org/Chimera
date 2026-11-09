@@ -44,7 +44,6 @@ _ABI_GPRS = {
     "t0", "t1", "t2", "t3", "t4", "t5", "t6",
     "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
     "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
-    "fp",
 }
 
 _F_TO_ABI = {
@@ -97,7 +96,7 @@ def _tokenize_register_candidates(text: str) -> list[str]:
     把一段操作数字符串切成 token。
 
     这里故意不用宽松的 “单词提取” 正则，因为像 `0x1` 这种立即数里会错误拆出 `x1`。
-    我们改成“按非字母数字分隔”，这样：
+    按分隔符切分，并保留点和下划线以避免拆开符号名：
     - `(a0)` -> `a0`
     - `0x1`  -> `0x1`
     - `8(sp)` -> `8`, `sp`
@@ -161,18 +160,13 @@ def collect_scalar_register_uses(insn: RVInstruction) -> tuple[set[str], set[str
     这一步只做“寄存器占用识别”，不判断它是输入还是输出；
     对 temp allocator 而言，只要语义里已经用到了，就应该避免拿来当中间寄存器。
 
-    为了尽量稳妥，这里同时检查：
-    - `insn.operands`：结构化操作数字段；
-    - `insn.op_str`：原始操作数字符串。
+    只读取结构化 operands；op_str 用于诊断，不参与寄存器使用事实。
     """
     gprs: set[str] = set()
     fprs: set[str] = set()
 
-    texts: list[str] = [insn.op_str]
-    texts.extend(str(operand) for operand in insn.operands)
-
-    for text in texts:
-        for token in _tokenize_register_candidates(text):
+    for operand in insn.operands:
+        for token in _tokenize_register_candidates(str(operand)):
             lowered = token.lower()
 
             # 先过滤向量寄存器，避免 `v8` 进入后续标量归一化流程。

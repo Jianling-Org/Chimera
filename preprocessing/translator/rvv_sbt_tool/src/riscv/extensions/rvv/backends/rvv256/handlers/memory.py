@@ -21,7 +21,7 @@ from riscv.extensions.rvv.runtime.layout import SimulatedStateLayout
 from riscv.extensions.rvv.translation.contracts import InstructionValidationError
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
 from riscv.extensions.rvv.backends.rvv256.temp_regs import VRegTempAllocator
-from riscv.extensions.rvv.translation.temps import TempRegisterAllocator
+from riscv.extensions.rvv.translation.temps import TempRegisterAllocator, record_vreg_group
 from riscv.extensions.rvv.backends.rvv256.support import (
     _chunk_size,
     _emit_mask_setup,
@@ -903,9 +903,10 @@ def _build_vle8ff_v_lines(context) -> list[str]:
     """
     翻译 vle8ff.v 指令 (256-bit 模式)
 
-    使用实际 RVV `vle8ff.v` 做 256-bit chunk load。若非首元素 fault 使
-    硬件 `vl` 小于当前 chunk AVL，则同步缩短 simulated CSR.vl 为已加载总数。
-    首元素 fault 仍按硬件 trap 路径处理，不在翻译块内吞掉异常。
+    首块最多加载32字节；后续块屏蔽元素0，最多加载31个新字节。
+    后续块的源/目的基址退一字节，但屏蔽位置不访问内存，避免重复读取。
+    因此只有源元素0能触发首元素异常；其他 fault 缩短硬件 vl，扣除
+    屏蔽前缀后同步模拟 CSR.vl，无需 Runtime 异常恢复。
     """
     insn = context.instruction
     allocator = context.layout
@@ -922,6 +923,7 @@ def _build_vle8ff_v_lines(context) -> list[str]:
 
     vtemps = VRegTempAllocator(insn)
     temp_vreg = vtemps.alloc_vreg()
+    record_vreg_group("v0", 1)
 
     temps = context.temp_register_allocator
     remaining = temps.alloc_gpr()
@@ -947,16 +949,24 @@ def _build_vle8ff_v_lines(context) -> list[str]:
     lines.append(f"    li      {loaded_total}, 0")
     lines.append(f"{loop_label}:")
     lines.append(f"    beqz    {remaining}, {end_label}")
-    lines.append(f"    li      {avl}, 32")
-    lines.append(f"    bltu    {avl}, {remaining}, {avl_ready}   # use 32 when remaining > 32")
-    lines.append(f"    mv      {avl}, {remaining}                # final partial chunk")
+    lines.append(f"    snez    {tmp}, {loaded_total}            # masked prefix after the first chunk")
+    lines.append(f"    add     {avl}, {remaining}, {tmp}")
+    lines.append(f"    li      {actual_vl}, 32")
+    lines.append(f"    bleu    {avl}, {actual_vl}, {avl_ready}")
+    lines.append(f"    mv      {avl}, {actual_vl}")
     lines.append(f"{avl_ready}:")
     lines.append(f"    vsetvli zero, {avl}, e8, m1, ta, ma")
-    lines.append(f"    vle8ff.v {temp_vreg}, ({mem_ptr})")
-    lines.append(f"    csrr    {actual_vl}, vl                   # actual elements loaded by vle8ff")
-    lines.append(f"    vse8.v  {temp_vreg}, ({vd_ptr})")
+    lines.append(f"    vid.v   {temp_vreg}")
+    lines.append(f"    vmsgeu.vx v0, {temp_vreg}, {tmp}")
+    lines.append(f"    sub     {mem_ptr}, {mem_ptr}, {tmp}")
+    lines.append(f"    sub     {vd_ptr}, {vd_ptr}, {tmp}")
+    lines.append(f"    vle8ff.v {temp_vreg}, ({mem_ptr}), v0.t")
+    lines.append(f"    csrr    {actual_vl}, vl                   # hardware vl includes the masked prefix")
+    lines.append(f"    vse8.v  {temp_vreg}, ({vd_ptr}), v0.t")
     lines.append(f"    add     {mem_ptr}, {mem_ptr}, {actual_vl}")
     lines.append(f"    add     {vd_ptr}, {vd_ptr}, {actual_vl}")
+    lines.append(f"    sub     {actual_vl}, {actual_vl}, {tmp}   # exclude the masked prefix")
+    lines.append(f"    sub     {avl}, {avl}, {tmp}")
     lines.append(f"    add     {loaded_total}, {loaded_total}, {actual_vl}")
     lines.append(f"    beq     {actual_vl}, {avl}, {full_chunk}")
     lines.append(f"    j       {trim_label}                      # non-first fault trimmed vl")
@@ -1073,201 +1083,6 @@ def _build_vluxei64_v_lines(context) -> list[str]:
     return _emit_vluxei_v(insn, state, allocator, new_label, index_eew=64)
 
 
-# ============================================================================
-# vl1r.v / vl1re*.v / vl4r.v 指令翻译 (整寄存器加载)
-# ============================================================================
-
-def _emit_vlr_like(
-    insn: RVInstruction,
-    state: StateTracker,
-    allocator: SimulatedStateLayout,
-    new_label,
-    mnemonic: str,
-    eew: int,
-    nf: int,
-) -> List[str]:
-    """
-    翻译 whole-register load 指令 (256-bit 模式)
-
-    格式: vl{nf}r.v/vl{nf}re*.v vd, (rs1)
-    语义: 从内存加载 nf 个完整向量寄存器到 vd..vd+nf-1.
-    不依赖 vl, 总是加载完整的 nf 个 vreg.
-
-    当前 simulated_cpu_state 中每个 vreg 固定为 128 字节. 这里按指令
-    编码 EEW 选择实际搬运指令, 每个 chunk 仍固定为 32 字节.
-    """
-    lines = []
-    operands = insn.operands
-    if len(operands) < 2:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = str(operands[0])
-    rs1 = str(operands[1]).strip('()')
-    vd_num = int(vd[1:]) if vd.startswith('v') and vd[1:].isdigit() else -1
-    if vd_num < 0 or vd_num + nf > 32 or vd_num % nf != 0:
-        raise InstructionValidationError(
-            insn,
-            f"Invalid vector register group for {insn.opcode}: {insn.op_str}",
-        )
-
-    total_bytes = nf * allocator.vreg_size
-    chunk_bytes = 32
-    num_chunks = total_bytes // chunk_bytes
-    chunk_elems = chunk_bytes // (eew // 8)
-
-    vd_base_off = allocator.get_offset(vd)
-
-    vtemps = VRegTempAllocator(insn)
-    temp_vreg = vtemps.alloc_vreg()
-
-    temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
-    mem_ptr = temps.alloc_gpr()
-    vd_ptr = temps.alloc_gpr()
-    chunk_count = temps.alloc_gpr()
-    temp = temps.alloc_gpr()
-    vle_instr = _get_vle_instr(eew)
-    vse_instr = _get_vse_instr(eew)
-
-    dest_desc = vd if nf == 1 else f"{vd}..v{vd_num + nf - 1}"
-    lines.append(f"# {mnemonic} {vd}, ({rs1}) (256-bit mode)")
-    lines.append(f"# Semantic: load {total_bytes}B into {dest_desc} from mem[{rs1}] (whole-register, EEW={eew})")
-    lines.append("")
-
-    lines.append(f"    mv      {mem_ptr}, {rs1}")
-    lines.append("")
-
-    lines.append(f"    li      {vd_ptr}, {vd_base_off:#x}")
-    lines.append(f"    add     {vd_ptr}, t6, {vd_ptr}            # {vd_ptr} = &{vd}")
-    lines.append("")
-
-    lines.append(f"    li      {chunk_count}, {num_chunks}")
-    main_loop = new_label("vlr_main")
-    after_main = new_label("vlr_after")
-
-    lines.append(f"    # --- 主循环: 每块 {chunk_bytes} 字节, 共 {num_chunks} 块 ---")
-    lines.append(f"{main_loop}:")
-    _emit_vsetvl_for_chunk(lines, chunk_elems, eew, "m1", chunk_count, scratch_reg=temp)
-    lines.append("")
-    lines.append(f"    {vle_instr} {temp_vreg}, ({mem_ptr})              # 从内存加载 32 字节")
-    lines.append(f"    {vse_instr} {temp_vreg}, ({vd_ptr})               # 写回 sim_state")
-    lines.append("")
-    lines.append(f"    addi    {mem_ptr}, {mem_ptr}, {chunk_bytes}")
-    lines.append(f"    addi    {vd_ptr}, {vd_ptr}, {chunk_bytes}")
-    lines.append(f"    addi    {chunk_count}, {chunk_count}, -1")
-    lines.append(f"    bnez    {chunk_count}, {main_loop}")
-    lines.append(f"{after_main}:")
-
-    return lines
-
-
-def _build_vl1r_v_lines(context) -> list[str]:
-    """翻译 vl1r.v 指令 (整寄存器加载, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl1r.v", eew=8, nf=1)
-
-
-def _build_vl1re16_v_lines(context) -> list[str]:
-    """翻译 vl1re16.v 指令 (EEW=16 的整寄存器加载, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl1re16.v", eew=16, nf=1)
-
-
-def _build_vl1re32_v_lines(context) -> list[str]:
-    """翻译 vl1re32.v 指令 (EEW=32 的整寄存器加载, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl1re32.v", eew=32, nf=1)
-
-
-def _build_vl2r_v_lines(context) -> list[str]:
-    """翻译 vl2r.v 指令 (2-register whole-register load, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl2r.v", eew=8, nf=2)
-
-
-def _build_vl2re16_v_lines(context) -> list[str]:
-    """翻译 vl2re16.v 指令 (EEW=16 的 2-register whole-register load, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl2re16.v", eew=16, nf=2)
-
-
-def _build_vl2re32_v_lines(context) -> list[str]:
-    """翻译 vl2re32.v 指令 (EEW=32 的 2-register whole-register load, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl2re32.v", eew=32, nf=2)
-
-
-def _build_vl4re16_v_lines(context) -> list[str]:
-    """翻译 vl4re16.v 指令 (EEW=16 的 4-register whole-register load, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl4re16.v", eew=16, nf=4)
-
-
-def _build_vl4re32_v_lines(context) -> list[str]:
-    """翻译 vl4re32.v 指令 (EEW=32 的 4-register whole-register load, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl4re32.v", eew=32, nf=4)
-
-
-def _build_vl4re64_v_lines(context) -> list[str]:
-    """翻译 vl4re64.v 指令 (EEW=64 的 4-register whole-register load, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl4re64.v", eew=64, nf=4)
-
-
-def _build_vl8re32_v_lines(context) -> list[str]:
-    """翻译 vl8re32.v 指令 (EEW=32 的 8-register whole-register load, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl8re32.v", eew=32, nf=8)
-
-
-def _build_vl8re64_v_lines(context) -> list[str]:
-    """翻译 vl8re64.v 指令 (EEW=64 的 8-register whole-register load, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl8re64.v", eew=64, nf=8)
-
-
-def _build_vl1re64_v_lines(context) -> list[str]:
-    """翻译 vl1re64.v 指令 (EEW=64 的整寄存器加载, 256-bit 模式)"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlr_like(insn, state, allocator, new_label, "vl1re64.v", eew=64, nf=1)
-
-
 def _build_vsm_v_lines(context) -> list[str]:
     """
     翻译 vsm.v 指令 (mask store, 256-bit 模式)
@@ -1316,196 +1131,6 @@ def _build_vsm_v_lines(context) -> list[str]:
     lines.append(f"    addi    {byte_count}, {byte_count}, -1")
     lines.append(f"    j       {loop_label}")
     lines.append(f"{end_label}:")
-
-    return lines
-
-
-def _emit_vsr_v(
-    insn: RVInstruction,
-    state: StateTracker,
-    allocator: SimulatedStateLayout,
-    new_label,
-    nf: int,
-) -> List[str]:
-    """
-    翻译 whole-register store 指令 (256-bit 模式)
-
-    格式: vs{nf}r.v vs3, (rs1)
-    语义: 将 nf 个连续完整向量寄存器从 simulated_cpu_state 存到内存.
-    不依赖 vl/vtype.
-    """
-    lines = []
-    operands = insn.operands
-    if len(operands) < 2:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vs3 = str(operands[0])
-    rs1 = str(operands[1]).strip('()')
-    vs3_num = int(vs3[1:]) if vs3.startswith('v') and vs3[1:].isdigit() else -1
-    if vs3_num < 0 or vs3_num + nf > 32 or vs3_num % nf != 0:
-        raise InstructionValidationError(
-            insn,
-            f"Invalid vector register group for {insn.opcode}: {insn.op_str}",
-        )
-
-    total_bytes = nf * allocator.vreg_size
-    chunk_bytes = 32
-    num_chunks = total_bytes // chunk_bytes
-
-    vs3_base_off = allocator.get_offset(vs3)
-
-    vtemps = VRegTempAllocator(insn)
-    temp_vreg = vtemps.alloc_vreg()
-
-    temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
-    mem_ptr = temps.alloc_gpr()
-    vs3_ptr = temps.alloc_gpr()
-    chunk_count = temps.alloc_gpr()
-
-    source_desc = vs3 if nf == 1 else f"{vs3}..v{vs3_num + nf - 1}"
-    lines.append(f"# vs{nf}r.v {vs3}, ({rs1}) (256-bit mode)")
-    lines.append(f"# Semantic: store {total_bytes}B from {source_desc} to mem[{rs1}] (whole-register)")
-    lines.append("")
-
-    lines.append(f"    mv      {mem_ptr}, {rs1}")
-    lines.append("")
-
-    lines.append(f"    li      {vs3_ptr}, {vs3_base_off:#x}")
-    lines.append(f"    add     {vs3_ptr}, t6, {vs3_ptr}           # {vs3_ptr} = &{vs3}")
-    lines.append("")
-
-    lines.append(f"    li      {chunk_count}, {num_chunks}")
-    main_loop = new_label(f"vs{nf}r_main")
-    after_main = new_label(f"vs{nf}r_after")
-
-    lines.append(f"    # --- 主循环: 每块 {chunk_bytes} 字节, 共 {num_chunks} 块 ---")
-    lines.append(f"{main_loop}:")
-    lines.append(f"    vsetivli zero, 8, e32, m1, ta, ma")
-    lines.append("")
-    lines.append(f"    vle32.v {temp_vreg}, ({vs3_ptr})              # 从 sim_state 加载 32 字节")
-    lines.append(f"    vse32.v {temp_vreg}, ({mem_ptr})              # 写回真实内存")
-    lines.append("")
-    lines.append(f"    addi    {vs3_ptr}, {vs3_ptr}, {chunk_bytes}")
-    lines.append(f"    addi    {mem_ptr}, {mem_ptr}, {chunk_bytes}")
-    lines.append(f"    addi    {chunk_count}, {chunk_count}, -1")
-    lines.append(f"    bnez    {chunk_count}, {main_loop}")
-    lines.append(f"{after_main}:")
-
-    return lines
-
-
-def _build_vs1r_v_lines(context) -> list[str]:
-    """翻译 vs1r.v 指令 (1 个整向量寄存器 store, 256-bit 模式)。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vsr_v(insn, state, allocator, new_label, nf=1)
-
-
-def _build_vs2r_v_lines(context) -> list[str]:
-    """翻译 vs2r.v 指令 (2 个整向量寄存器 store, 256-bit 模式)。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vsr_v(insn, state, allocator, new_label, nf=2)
-
-
-def _build_vs4r_v_lines(context) -> list[str]:
-    """翻译 vs4r.v 指令 (4 个整向量寄存器 store, 256-bit 模式)。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vsr_v(insn, state, allocator, new_label, nf=4)
-
-
-def _build_vs8r_v_lines(context) -> list[str]:
-    """翻译 vs8r.v 指令 (8 个整向量寄存器 store, 256-bit 模式)。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vsr_v(insn, state, allocator, new_label, nf=8)
-
-
-def _build_vl4r_v_lines(context) -> list[str]:
-    """
-    翻译 vl4r.v 指令 (256-bit 模式)
-
-    格式: vl4r.v vd, (rs1)
-    语义: 从内存加载 512 字节到连续 4 个向量寄存器 vd..vd+3
-    不依赖 vl, 总是加载完整的 4 个 vregs.
-
-    策略:
-    - 16 个块, 每块 32 字节
-    - 每个块: vle32.v 从内存加载 -> vse32.v 写回 sim_state
-    - 指针连续前进
-    :return: 生成的汇编代码行列表
-    """
-    insn = context.instruction
-    allocator = context.layout
-    new_label = context.new_label
-    lines = []
-    operands = insn.operands
-    if len(operands) < 2:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = str(operands[0])
-    rs1 = str(operands[1]).strip('()')
-
-    # 四个连续槽位的总字节数必须读取统一 ABI 布局，不能在 handler 中复制
-    # 128 B 常量；当前合同仍会得到 512 B。
-    total_bytes = 4 * allocator.vreg_size
-    chunk_bytes = 32  # 每个块 32 字节 (256-bit)
-    num_chunks = total_bytes // chunk_bytes  # 16
-
-    # vd 基址偏移
-    vd_base_off = allocator.get_offset(vd)
-
-    # 分配临时向量寄存器
-    vtemps = VRegTempAllocator(insn)
-    temp_vreg = vtemps.alloc_vreg()
-
-    # 分配 GPR
-    temps = context.temp_register_allocator
-    mem_ptr = temps.alloc_gpr()
-    vd_ptr = temps.alloc_gpr()
-    chunk_count = temps.alloc_gpr()
-    temp = temps.alloc_gpr()
-
-    lines.append(f"# vl4r.v {vd}, ({rs1}) (256-bit mode)")
-    lines.append(f"# Semantic: load 512B into {vd}..v{int(vd[1:])+3} from mem[{rs1}]")
-    lines.append("")
-
-    # 拷贝内存基址
-    lines.append(f"    mv      {mem_ptr}, {rs1}")
-    lines.append("")
-
-    # 计算 vd 基址
-    lines.append(f"    li      {vd_ptr}, {vd_base_off:#x}")
-    lines.append(f"    add     {vd_ptr}, t6, {vd_ptr}            # {vd_ptr} = &{vd}")
-    lines.append("")
-
-    # 循环 16 个块
-    lines.append(f"    li      {chunk_count}, {num_chunks}")
-    main_loop = new_label("vl4r_main")
-    after_main = new_label("vl4r_after")
-
-    lines.append(f"    # --- 主循环: 每块 {chunk_bytes} 字节, 共 {num_chunks} 块 ---")
-    lines.append(f"{main_loop}:")
-    # 8 × e32 = 32 字节, 等于 _chunk_bytes()
-    lines.append(f"    vsetivli zero, 8, e32, m1, ta, ma")
-    lines.append("")
-    lines.append(f"    vle32.v {temp_vreg}, ({mem_ptr})              # 从内存加载 32 字节")
-    lines.append(f"    vse32.v {temp_vreg}, ({vd_ptr})               # 写回 sim_state")
-    lines.append("")
-    lines.append(f"    addi    {mem_ptr}, {mem_ptr}, {chunk_bytes}")
-    lines.append(f"    addi    {vd_ptr}, {vd_ptr}, {chunk_bytes}")
-    lines.append(f"    addi    {chunk_count}, {chunk_count}, -1")
-    lines.append(f"    bnez    {chunk_count}, {main_loop}")
-    lines.append(f"{after_main}:")
 
     return lines
 
@@ -1869,6 +1494,7 @@ def _build_vsseg4e64_v_lines(context) -> list[str]:
     # v8/v10/v12/v14 是一个合法的 NF=4、LMUL=m2 临时 tuple。源 v24 等
     # 名字只描述模拟状态槽，并不是翻译块入口处的 live 物理 vreg。
     target_fields = ("v8", "v10", "v12", "v14")
+    record_vreg_group("v8", 8)
     chunk_n = 8
     field_step = 64
     memory_step = chunk_n * 4 * 8

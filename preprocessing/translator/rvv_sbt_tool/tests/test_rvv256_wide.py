@@ -1,5 +1,6 @@
 """RVV256 宽 LMUL 路径的规划、代码形状和回退合同测试。"""
 
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 import re
@@ -11,7 +12,10 @@ import pytest
 
 from riscv.frontend.parser import AsmParser
 from riscv.extensions.rvv.backends.rvv256.specs import RVV256_SAME_WIDTH_OPCODES
+from riscv.extensions.rvv.backends.rvv256.backend import RVV256Dispatcher
 from riscv.extensions.rvv.backends.rvv256.planning import WideVRegGroupAllocator, plan_wide_chunk, plan_wide_operands
+from riscv.extensions.rvv.analysis.config import StateTracker
+from riscv.extensions.rvv.runtime.layout import SimulatedStateLayout
 from riscv.frontend.model import RVInstruction, RVProgram
 from rvv_sbt_rvv import translate
 from rvv_sbt_rvv import translate_program
@@ -716,6 +720,29 @@ def test_default_native_mask_profile_uses_m1_temp_pool(command, native_operation
     assert "CSR.vstart = 0 after vector completion" in output
     # 保守 profile 的数据/输出临时量来自既有池；v0 仍只作 execution mask。
     assert re.search(r"(?m)^\s*(?:vlm\.v|vle8\.v|vmseq\.vi|vmor\.mm|vfirst\.m|vcpop\.m)\s+v(?:2[4-9]|3[01])", output)
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_native_mask_lowering_ignores_diagnostic_registers(wide):
+    instruction = AsmParser().parse_string("vfirst.m t6,v31")[0]
+
+    def lower(source):
+        state = StateTracker(vlenb=128)
+        state.apply_init_vtype("sew=64,lmul=1")
+        dispatcher = RVV256Dispatcher(wide_lmul=wide)
+        context = dispatcher.make_context(source, state, SimulatedStateLayout())
+        return dispatcher.lower(context, dispatcher.plan(context))
+
+    reference = lower(instruction)
+    actual = lower(replace(instruction, op_str=(
+        "diagnostic t0 t1 t2 t3 t4 t5 a0 a1 a2 a3 ft0 ft1 ft2 ft3 ft4 ft5 "
+        "ft6 ft7 ft8 ft9 ft10 ft11 v24 v25 v26 v27 v28 v29 v30 v31"
+    )))
+    assert actual.is_lowered
+    assert actual == reference
+    assert actual.semantic_inputs == frozenset()
+    assert actual.semantic_outputs == frozenset({"t6"})
+    assert any("RVV256-NATIVE-MASK" in line for line in actual.assembly_lines)
 
 
 def test_conservative_vmseq_e64_promotes_to_byte_aligned_m2_chunks():

@@ -65,10 +65,6 @@ def test_vadd_rvv():
     """测试 vadd_rvv 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'vadd_rvv.objdump.s')
 
-    if not os.path.exists(asm_path):
-        return
-
-
     # 解析汇编文件
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
@@ -109,10 +105,6 @@ def test_daxpy_k():
     """测试 daxpy_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'daxpy_k.objdump.s')
 
-    if not os.path.exists(asm_path):
-        return
-
-
     # 解析汇编文件
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
@@ -148,21 +140,17 @@ def test_daxpy_k():
     # 检查关键指令是否被翻译
     key_instructions = ['vle64.v', 'vse64.v', 'vlse64.v', 'vsse64.v',
                         'vfmacc.vf', 'vfmv.v.f', 'vmv.s.x', 'vfredusum.vs']
-    for op in key_instructions:
-        if op in str(opcodes):
-            # 检查是否在输出中 (翻译后的注释)
-            if op.replace('.', '_') in output or op in output:
-                pass
+    assert set(key_instructions) <= opcodes
+    target_instructions = parser.parse_string(output)
+    target_opcodes = {insn.opcode for insn in target_instructions}
+    assert {'fld', 'fsd', 'fmadd.d', 'fmv.d.x', 'fadd.d'} <= target_opcodes, "Missing scalar daxpy instructions"
+    assert not any(is_vector_instruction(insn) for insn in target_instructions), "Untranslated RVV instructions"
 
 
 
 def test_saxpy_k():
     """测试 saxpy_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'saxpy_k.objdump.s')
-
-    if not os.path.exists(asm_path):
-        return
-
 
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
@@ -199,10 +187,6 @@ def test_dcopy_k():
     """测试 dcopy_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'dcopy_k.objdump.s')
 
-    if not os.path.exists(asm_path):
-        return
-
-
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
 
@@ -236,10 +220,6 @@ def test_dcopy_k():
 def test_ccopy_k():
     """测试 ccopy_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'ccopy_k.objdump.s')
-
-    if not os.path.exists(asm_path):
-        return
-
 
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
@@ -277,10 +257,6 @@ def test_dswap_k():
     """测试 dswap_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'dswap_k.objdump.s')
 
-    if not os.path.exists(asm_path):
-        return
-
-
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
 
@@ -316,10 +292,6 @@ def test_dswap_k():
 def test_caxpy_k():
     """测试 caxpy_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'caxpy_k.objdump.s')
-
-    if not os.path.exists(asm_path):
-        return
-
 
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
@@ -359,10 +331,6 @@ def test_zaxpy_k():
     """测试 zaxpy_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'zaxpy_k.objdump.s')
 
-    if not os.path.exists(asm_path):
-        return
-
-
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
 
@@ -401,10 +369,6 @@ def test_sscal_k():
     """测试 sscal_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'sscal_k.objdump.s')
 
-    if not os.path.exists(asm_path):
-        return
-
-
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
 
@@ -438,10 +402,6 @@ def test_sscal_k():
 def test_dscal_k():
     """测试 dscal_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'dscal_k.objdump.s')
-
-    if not os.path.exists(asm_path):
-        return
-
 
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
@@ -479,10 +439,6 @@ def test_sdot_k():
     """测试 sdot_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'sdot_k.objdump.s')
 
-    if not os.path.exists(asm_path):
-        return
-
-
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)
 
@@ -518,10 +474,6 @@ def test_sdot_k():
 def test_ddot_k():
     """测试 ddot_k 翻译"""
     asm_path = os.path.join(FIXTURES_DIR, 'ddot_k.objdump.s')
-
-    if not os.path.exists(asm_path):
-        return
-
 
     parser = AsmParser()
     instructions = parser.parse_file(asm_path)

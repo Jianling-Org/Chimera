@@ -7,8 +7,6 @@ registry、标签会话和公开 plan/lower 调用。
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from enum import Enum
 from typing import Callable
 
 from riscv.extensions.rvv.instruction import peek_mask_operand
@@ -35,28 +33,7 @@ from riscv.extensions.rvv.translation.contracts import (
     LoweringStatus,
 )
 from riscv.extensions.rvv.translation.vstart import apply_vstart_policy
-
-
-class CandidateStatus(str, Enum):
-    """RVV256 lowering 候选的显式决策。"""
-
-    NOT_APPLICABLE = "not-applicable"
-    LOWERED = "lowered"
-
-
-@dataclass(frozen=True, slots=True)
-class CandidateAttempt:
-    """隔离历史 emitter 的 ``None``，避免其跨越 lowering 模块边界。"""
-
-    status: CandidateStatus
-    assembly: AssemblyBuilderOutput | None = None
-
-    def __post_init__(self) -> None:
-        if self.status is CandidateStatus.LOWERED:
-            if self.assembly is None:
-                raise ValueError("LOWERED 候选必须携带汇编结果")
-        elif self.assembly is not None:
-            raise ValueError("NOT_APPLICABLE 候选不能携带汇编结果")
+from riscv.extensions.rvv.translation.temps import TempRegisterAllocationError
 
 
 def rvv256_fallback_result(
@@ -83,27 +60,16 @@ class RVV256Lowerer:
         self.wide_lmul = bool(wide_lmul)
 
     @staticmethod
-    def _attempt_emitter(
-        emitter: Callable[[], AssemblyBuilderOutput | None],
-    ) -> CandidateAttempt:
-        """把历史 emitter 的可选返回值收敛为显式候选决策。"""
-
-        translated = emitter()
-        if translated is None:
-            return CandidateAttempt(CandidateStatus.NOT_APPLICABLE)
-        return CandidateAttempt(CandidateStatus.LOWERED, assembly=translated)
-
-    @classmethod
     def _first_candidate(
-        cls, emitters: tuple[Callable[[], AssemblyBuilderOutput | None], ...]
-    ) -> CandidateAttempt:
+        emitters: tuple[Callable[[], AssemblyBuilderOutput | None], ...]
+    ) -> AssemblyBuilderOutput | None:
         """按既定优先级选择首个可用候选。"""
 
         for emitter in emitters:
-            attempt = cls._attempt_emitter(emitter)
-            if attempt.status is not CandidateStatus.NOT_APPLICABLE:
-                return attempt
-        return CandidateAttempt(CandidateStatus.NOT_APPLICABLE)
+            translated = emitter()
+            if translated is not None:
+                return translated
+        return None
 
     def _build_lines(
         self, context: HandlerContext, plan: LoweringPlan
@@ -125,7 +91,7 @@ class RVV256Lowerer:
 
         # Whole-register form 只搬运固定 raw bytes，不读取 vl/vtype；优先走
         # 原生 vl*r/vs*r 路径，避免误落入逐元素 builder。
-        attempt = self._first_candidate((
+        translated = self._first_candidate((
             lambda: emit_wide_whole_register_move(
                 insn, allocator, dispatcher, wide_lmul=self.wide_lmul
             ),
@@ -133,23 +99,22 @@ class RVV256Lowerer:
                 insn, allocator, dispatcher, wide_lmul=self.wide_lmul
             ),
         ))
-        if attempt.status is CandidateStatus.LOWERED:
-            return attempt.assembly
+        if translated is not None:
+            return translated
 
-        operands = tuple(str(item).strip() for item in insn.operands)
         is_masked = peek_mask_operand(insn) is not None
 
         # mask compare/logic/scan 在两种 profile 都有显式实现，且必须先于
         # 普通宽算术规划；否则 mask 结果会被当成普通数据向量提交。
-        attempt = self._attempt_emitter(lambda: emit_wide_mask(
+        translated = emit_wide_mask(
             insn,
             state,
             allocator,
             dispatcher,
             wide_lmul=self.wide_lmul,
-        ))
-        if attempt.status is CandidateStatus.LOWERED:
-            return attempt.assembly
+        )
+        if translated is not None:
+            return translated
 
         # Hardware-validated forms have one implementation in both profiles.
         primary_hotspot = not is_masked and (
@@ -176,14 +141,14 @@ class RVV256Lowerer:
             return translated
 
         if self.wide_lmul:
-            attempt = self._first_candidate((
+            translated = self._first_candidate((
                 lambda: emit_wide_reduction(insn, state, allocator, dispatcher),
                 lambda: emit_wide_hot_arithmetic(insn, state, allocator, dispatcher),
                 lambda: emit_wide_arithmetic(insn, state, allocator, dispatcher, plan.spec),
                 lambda: emit_wide_memory(insn, state, allocator, dispatcher),
             ))
-            if attempt.status is CandidateStatus.LOWERED:
-                return attempt.assembly
+            if translated is not None:
+                return translated
 
             # 只由宽 profile 提供的 masked form 若因具体 shape 无法规划，
             # 必须拒绝，不能落入会忽略 v0.t 的保守 builder。
@@ -217,7 +182,7 @@ class RVV256Lowerer:
             )
         except InstructionValidationError as exc:
             return rvv256_fallback_result(exc.status, exc.diagnostic)
-        except ValueError as exc:
+        except TempRegisterAllocationError as exc:
             diagnostic = LoweringDiagnostic(
                 "invalid-form", f"{context.instruction.opcode}: {exc}"
             )

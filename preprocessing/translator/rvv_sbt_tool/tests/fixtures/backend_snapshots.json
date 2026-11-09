@@ -20,19 +20,19 @@
   "normalized_assembly": {
     "scalar-e32m1": {
       "line_count": 54,
-      "sha256": "686178e7248008b2773f22775bc46b1b7669d57793ea30ae86283d278a61ab97"
+      "sha256": "fd3e31d655acb9d358c0fefe9e5a655ccc348c2b03e8d42300229293f0b5703e"
     },
     "rvv256-wide-e32m1": {
       "line_count": 42,
-      "sha256": "07004e302dfb4118947c73f131ee05a179fe82d21e6861a00fae73a04a41144d"
+      "sha256": "e1f36f184df139301c3a0ff974cf9bb892658f7a4c9e229d700193e4b0ca4027"
     },
     "rvv256-conservative-e32m1": {
       "line_count": 73,
-      "sha256": "52dc616536256012d07569d0a4a574c6ba6ed29284a4ec0e330aac9d910817b4"
+      "sha256": "4758690bfc0858b2f89e893322b1c25cce102264ba468aa5bea4a72874bea008"
     },
     "rvv1024-transition-e32m1": {
-      "line_count": 62,
-      "sha256": "a8435c726b93b601759e23ffccd449f51fe2bc30449bfe76d110846008f858fc"
+      "line_count": 59,
+      "sha256": "60cf2b5be67339502a688d1957e339b314d62d81a02cfda54a8689e223069653"
     }
   }
 }

@@ -21,6 +21,7 @@ from riscv.extensions.rvv.translation.contracts import (
     LoweringStatus,
     UnsupportedInstructionError,
 )
+from riscv.extensions.rvv.runtime.access import STATE_BASE_MARKER
 from riscv.extensions.rvv.runtime.layout import SimulatedStateLayout
 from riscv.extensions.rvv.analysis.config import StateTracker
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
@@ -238,15 +239,15 @@ class VTypeDispatchEmitter:
         vtype_reg = temps.alloc_gpr()
         case_reg = temps.alloc_gpr()
         case_labels = [
-            self._get_dispatch_label(dispatcher, f"vtype_case_{index}")
+            dispatcher.get_loop_label(f"vtype_case_{index}")
             for index, _ in enumerate(known_vtypes)
         ]
-        end_label = self._get_dispatch_label(dispatcher, "vtype_dispatch_end")
+        end_label = dispatcher.get_loop_label("vtype_dispatch_end")
 
         lines = [
             f"    # runtime vtype dispatch for {insn.opcode} {insn.op_str}".rstrip(),
             f"    li      {vtype_addr}, {CSR_OFFSETS['vtype']:#x}",
-            f"    add     {vtype_addr}, t6, {vtype_addr}",
+            f"    add     {vtype_addr}, t6, {vtype_addr}  # {STATE_BASE_MARKER}",
             f"    ld      {vtype_reg}, 0({vtype_addr})      # dispatch on simulated CSR.vtype",
         ]
         case_results: list[LoweringResult] = []
@@ -351,14 +352,6 @@ class VTypeDispatchEmitter:
         ).get_vtype_value()
 
     @staticmethod
-    def _get_dispatch_label(
-        dispatcher: BackendDispatcherProtocol, prefix: str
-    ) -> str:
-        """所有正式后端都必须由自己的标签命名空间分配标签。"""
-
-        return dispatcher.get_loop_label(prefix)
-
-    @staticmethod
     def _emit_unsupported_fallback(
         insn: RVInstruction, reason: str
     ) -> list[str]:
@@ -384,7 +377,7 @@ class VTypeDispatchEmitter:
         insn: RVInstruction,
         reason: str,
         fallback_policy: str,
-        dispatcher: BackendDispatcherProtocol | None = None,
+        dispatcher: BackendDispatcherProtocol,
     ) -> LoweringResult:
         """按 profile 把结构化失败转换为 ebreak 或 fail-closed 异常。
 
@@ -395,11 +388,7 @@ class VTypeDispatchEmitter:
         """
 
         if fallback_policy == "ebreak":
-            branded = (
-                None
-                if dispatcher is None
-                else dispatcher.fallback_result(insn, reason)
-            )
+            branded = dispatcher.fallback_result(insn, reason)
             if branded is not None:
                 return branded
             return self._unsupported_result(insn, reason)

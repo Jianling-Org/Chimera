@@ -21,10 +21,9 @@ from riscv.extensions.rvv.analysis.model import LEGAL_LMULS
 from riscv.extensions.rvv.backends.scalar.handlers import arithmetic, config, memory
 from riscv.extensions.rvv.translation import vector_csr as csr
 from riscv.extensions.rvv.translation.vstart import apply_vstart_policy
-from riscv.registers import normalize_fpr_name, normalize_gpr_name
 from riscv.extensions.rvv.translation.specs import (
     HandlerRegistry,
-    resolve_scalar_semantic_inputs,
+    make_scalar_result_resolvers,
 )
 from riscv.extensions.rvv.translation.validation import validate_source_operands
 
@@ -70,12 +69,14 @@ def _validator(min_operands: int):
 
     def validate(context: HandlerContext) -> tuple[str, ...]:
         operands = tuple(str(operand).strip() for operand in context.instruction.operands)
-        mask = operands[-1].lower() if operands and operands[-1].endswith(".t") else None
+        mask = operands[-1].lower() if operands and operands[-1].lower().endswith(".t") else None
+        if mask is not None:
+            operands = (*operands[:-1], mask)
         base_count = len(operands) - (1 if mask is not None else 0)
-        if base_count < min_operands:
+        if base_count != min_operands:
             raise InstructionValidationError(
                 context.instruction,
-                f"{context.instruction.opcode} 至少需要 {min_operands} 个非掩码操作数，"
+                f"{context.instruction.opcode} 需要恰好 {min_operands} 个非掩码操作数，"
                 f"实际为 {base_count}",
             )
 
@@ -97,28 +98,13 @@ def _validator(min_operands: int):
     return validate
 
 
-def _semantic_outputs(
-    context: HandlerContext, _plan: LoweringPlan
-) -> frozenset[str]:
-    insn = context.instruction
-    if not insn.operands:
-        return frozenset()
-    if insn.opcode in {"vsetvli", "vsetivli", "vsetvl", "vmv.x.s",
-                        "csrr", "csrrw", "csrrwi", "csrrs", "csrrsi", "csrrc", "csrrci"}:
-        register = normalize_gpr_name(str(insn.operands[0]))
-        return frozenset({register}) if register else frozenset()
-    if insn.opcode == "vfmv.f.s":
-        register = normalize_fpr_name(str(insn.operands[0]))
-        return frozenset({register}) if register else frozenset()
-    return frozenset()
-
-
-def _semantic_inputs(
-    context: HandlerContext, plan: LoweringPlan
-) -> frozenset[str]:
-    return resolve_scalar_semantic_inputs(
-        context.instruction, _semantic_outputs(context, plan)
-    )
+_semantic_outputs, _semantic_inputs = make_scalar_result_resolvers(
+    gpr_result_opcodes=frozenset({
+        "vsetvli", "vsetivli", "vsetvl",
+        "csrr", "csrrw", "csrrwi", "csrrs", "csrrsi", "csrrc", "csrrci",
+    }),
+    fpr_result_opcodes=frozenset({"vfmv.f.s"}),
+)
 
 
 def _register(
@@ -149,7 +135,7 @@ def _register(
         mask_policy=mask_policy,
         tail_policy=(
             TailPolicy.NOT_APPLICABLE
-            if category in {"memory-store", "csr"}
+            if category in {"config", "memory-store", "csr"}
             else TailPolicy.UNDISTURBED
         ),
         vstart_policy=(

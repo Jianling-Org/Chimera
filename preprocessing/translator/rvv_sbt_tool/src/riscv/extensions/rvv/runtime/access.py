@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from riscv.extensions.rvv.runtime.contract import LEGACY_OUTPUT_CONTRACT
+from riscv.extensions.rvv.runtime.contract import LEGACY_OUTPUT_CONTRACT, RVV256_TO_RVV1024
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS, SimulatedStateLayout
 
 
@@ -72,16 +72,17 @@ class StateAccessEmitter:
 
         return tls_state and self.state_base_mode == "helper"
 
-    def emit_base_load(self, *, tls_state: bool = True) -> list[str]:
-        """把当前线程的模拟状态基址装入 ``t6``。
+    def emit_base_load_phases(
+        self, *, tls_state: bool = True,
+    ) -> tuple[list[str], list[str]]:
+        """Split the reverse contract's Initial-Exec load around register spills.
 
-        Initial-Exec 模式只覆盖 ``t6`` 并只读 ``tp``。helper 模式
-        是显式兼容路径，必须按普通调用 ABI 保护 caller-saved
-        寄存器。非 TLS fixture 直接引用后端约定的本地对象。
+        The first phase only loads the GOT offset into t6; the second adds tp.
+        Other contracts and modes keep their complete sequence in phase two.
         """
 
         if not tls_state:
-            return [f"    la      t6, {self.non_tls_state_symbol}"]
+            return [], [f"    la      t6, {self.non_tls_state_symbol}"]
         if self.state_base_mode == "helper":
             lines: list[str] = []
             if self.lookup_profile:
@@ -90,21 +91,32 @@ class StateAccessEmitter:
                 "    call    get_simulated_cpu_state_addr@plt",
                 "    mv      t6, a0",
             ))
-            return lines
-        return [
-            f"    la.tls.ie t6, {self.state_symbol}",
-            "    add     t6, t6, tp",
-        ]
+            return [], lines
+        prefix = [f"    la.tls.ie t6, {self.state_symbol}"]
+        suffix = ["    add     t6, t6, tp"]
+        if (
+            self.state_symbol == RVV256_TO_RVV1024.state_symbol
+            and self.lookup_profile == RVV256_TO_RVV1024.lookup_profile
+            and self.non_tls_state_symbol == RVV256_TO_RVV1024.non_tls_state_symbol
+        ):
+            return prefix, suffix
+        return [], [*prefix, *suffix]
+
+    def emit_base_load(self, *, tls_state: bool = True) -> list[str]:
+        """Load the complete state address, preserving the existing interface."""
+
+        prefix, suffix = self.emit_base_load_phases(tls_state=tls_state)
+        return [*prefix, *suffix]
 
     @staticmethod
     def emit_address(destination: str, base: str, offset: int) -> str:
         """生成状态字段地址，正确处理超出 I 型立即数范围的偏移。"""
 
         if -2048 <= offset <= 2047:
-            return f"    addi    {destination}, {base}, {offset}"
+            return f"    addi    {destination}, {base}, {offset}  # {STATE_BASE_MARKER}"
         return "\n".join((
             f"    li      {destination}, {offset}",
-            f"    add     {destination}, {base}, {destination}",
+            f"    add     {destination}, {base}, {destination}  # {STATE_BASE_MARKER}",
         ))
 
     def emit_load_csr(

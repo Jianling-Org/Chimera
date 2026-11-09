@@ -7,6 +7,7 @@ import argparse
 from dataclasses import dataclass
 from pathlib import Path
 import shutil
+import re
 import subprocess
 import sys
 
@@ -18,7 +19,9 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from riscv.frontend.parser import AsmParser  # noqa: E402
+from riscv.extensions.rvv.analysis.model import LMUL_TOKENS, parse_init_vtype  # noqa: E402
 from riscv.extensions.rvv.runtime.contract import RVV1024_TO_RVV256  # noqa: E402
+from riscv.extensions.rvv.runtime.geometry import RVV1024_TO_RVV256_GEOMETRY  # noqa: E402
 from rvv_sbt_rvv import translate  # noqa: E402
 from riscv.extensions.rvv.backends.rvv256.specs import RVV256_SAME_WIDTH_OPCODES  # noqa: E402
 
@@ -1111,8 +1114,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--objdump", default="riscv64-unknown-linux-gnu-objdump")
     parser.add_argument("--qemu", default="qemu-riscv64")
     parser.add_argument("--qemu-cpu", default="rv64,v=true,vlen=256,elen=64,vext_spec=v1.0")
-    parser.add_argument("--llvm-mc", default="/opt/homebrew/opt/llvm/bin/llvm-mc")
-    parser.add_argument("--llvm-objdump", default="/opt/homebrew/opt/llvm/bin/llvm-objdump")
+    parser.add_argument("--llvm-mc", default="llvm-mc")
+    parser.add_argument("--llvm-objdump", default="llvm-objdump")
     parser.add_argument("--iterations", type=int, default=100000)
     return parser.parse_args()
 
@@ -1129,6 +1132,48 @@ def run(cmd: list[str], cwd: Path, stdout=None) -> None:
     subprocess.run(cmd, cwd=cwd, check=True, stdout=stdout)
 
 
+def expected_optimization(case: Case, assembly: str) -> bool:
+    opcode = case.command.split()[0]
+    whole = re.fullmatch(r"(v[ls]|vmv)([1248])r(e\d+)?\.v", opcode)
+    if whole or opcode in {"vmseq.vi", "vmor.mm", "vfirst.m", "vcpop.m"}:
+        vector = [insn for insn in AsmParser().parse_string(assembly)
+                  if insn.opcode.startswith("v")]
+        # These pools identify the implemented profile, not ISA legality.
+        first_temp = 8 if case.wide_lmul else 24
+    if whole:
+        count = int(whole[2])
+        geometry = RVV1024_TO_RVV256_GEOMETRY
+        width = geometry.ratio * min(count, 2)
+        suffix = (whole[3] or "") if whole[1] == "vl" else ""
+        expected = [(f"vl{width}r{suffix}.v", f"v{first_temp}"),
+                    (f"vs{width}r.v", f"v{first_temp}")] * max(1, count // 2)
+        actual = [(insn.opcode, insn.operands[0] if insn.operands else None)
+                  for insn in vector]
+        return "RVV256-NATIVE-WHOLE" in assembly and actual == expected
+    if opcode in {"vmseq.vi", "vmor.mm", "vfirst.m", "vcpop.m"}:
+        sew, lmul = 8, 8 if case.wide_lmul else 1
+        if opcode == "vmseq.vi":
+            source = parse_init_vtype(case.vtype)
+            geometry = RVV1024_TO_RVV256_GEOMETRY
+            # Conservative chunks must still hold a complete mask byte.
+            limit = 8 if case.wide_lmul else max(1, 8 * source.sew / geometry.target_vlen_bits)
+            sew, lmul = source.sew, min(geometry.ratio * source.lmul, limit)
+        configurations = [tuple(insn.operands[2:4]) for insn in vector
+                          if insn.opcode in {"vsetvli", "vsetivli"}]
+        registers = {int(operand[1:]) for insn in vector for operand in insn.operands
+                     if re.fullmatch(r"v\d+", operand)}
+        return ("RVV256-NATIVE-MASK" in assembly
+                and configurations == [(f"e{sew}", LMUL_TOKENS[lmul])]
+                and any(insn.opcode == opcode for insn in vector)
+                and bool(registers) and min(registers) == first_temp
+                and max(registers) < 32)
+    if opcode == "vsseg4e64.v":
+        return bool(re.search(r"(?m)^\s*vsseg4e64\.v\s+v\d+,", assembly))
+    if case.wide_lmul:
+        return "RVV256-WIDE" in assembly
+    return "Direct byte-aligned mask chunk into v0" in assembly and "RVV256-WIDE" not in assembly
+
+
 def translate_case(case: Case) -> None:
     case.directory.mkdir(parents=True, exist_ok=True)
     instructions = AsmParser().parse_string(case.command)
@@ -1139,13 +1184,7 @@ def translate_case(case: Case) -> None:
         tls_state=False,
         wide_lmul=case.wide_lmul,
     )
-    optimized_marker = (
-        "RVV256-WIDE" in assembly
-        or "RVV256-NATIVE-MASK" in assembly
-        or "RVV256-NATIVE-WHOLE" in assembly
-        or "Direct byte-aligned mask chunk into v0" in assembly
-        or (case.name == "vsseg4e64" and "vsseg4e64.v" in assembly)
-    )
+    optimized_marker = expected_optimization(case, assembly)
     if not optimized_marker:
         profile = "默认宽 profile" if case.wide_lmul else "--conservative"
         raise SystemExit(f"case {case.name} 未进入预期 {profile} 优化路径")
@@ -1167,6 +1206,9 @@ def build_case(case: Case, cc: str, objdump: str) -> None:
 
 def assemble_case(case: Case, llvm_mc: str, llvm_objdump: str) -> None:
     """只依赖 LLVM RISC-V 后端，生成目标对象和可审计反汇编。"""
+    for tool in (llvm_mc, llvm_objdump):
+        if shutil.which(tool) is None:
+            raise SystemExit(f"assemble requires {tool!r}; set --llvm-mc/--llvm-objdump to installed tools")
     run([
         llvm_mc,
         "-triple=riscv64-unknown-linux-gnu",
@@ -1233,7 +1275,8 @@ def main() -> int:
     if args.action == "list":
         for case in cases:
             profile = "默认宽 profile" if case.wide_lmul else "--conservative"
-            print(f"{case.name}: {case.command} [{case.vtype}; {profile}]")
+            display = case.name.replace("default_", "conservative_", 1)
+            print(f"{display}: {case.command} [{case.vtype}; {profile}; --case {case.name}]")
         return 0
     if args.action == "check-env":
         missing = [tool for tool in (args.cc, args.objdump, args.qemu) if shutil.which(tool) is None]

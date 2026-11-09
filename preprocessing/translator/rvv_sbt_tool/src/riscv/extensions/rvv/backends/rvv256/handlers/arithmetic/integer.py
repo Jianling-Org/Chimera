@@ -659,6 +659,8 @@ def _build_vor_vv_lines(context) -> list[str]:
     lines.append(f"    # --- 尾部 RVV chunk: 剩余 {tail_count} 个元素 ---")
     end_label = new_label("vor_vv_end")
     lines.append(f"    beqz    {tail_count}, {end_label}")
+    if is_masked:
+        _emit_mask_extraction_chunk(lines, sew, mask_bit_idx, v0_base, vl_reg, temp)
     lines.append(f"    vsetvli zero, {tail_count}, e{sew}, m1, ta, ma")
     lines.append(f"    {vle_instr} {vs2_vreg}, ({vs2_ptr})         # 加载 {vs2} tail")
     lines.append(f"    {vle_instr} {vs1_vreg}, ({vs1_ptr})         # 加载 {vs1} tail")
@@ -1501,7 +1503,6 @@ def _build_vsll_vi_lines(context) -> list[str]:
     sew = state.sew
     chunk_n = _chunk_size(sew)
     c_bytes = _chunk_bytes()
-    elem_bytes = sew // 8
     shift_amt = {8: 5, 16: 4, 32: 3, 64: 2}[sew]
     mask = chunk_n - 1
 
@@ -1518,7 +1519,6 @@ def _build_vsll_vi_lines(context) -> list[str]:
     tail_count = temps.alloc_gpr()
     vs2_ptr = temps.alloc_gpr()
     vd_ptr = temps.alloc_gpr()
-    data_reg = temps.alloc_gpr()
 
     temp = temps.alloc_gpr()
     if is_masked:
@@ -1526,8 +1526,6 @@ def _build_vsll_vi_lines(context) -> list[str]:
         v0_base = temps.alloc_gpr()
     vle_instr = _get_vle_instr(sew)
     vse_instr = _get_vse_instr(sew)
-    int_load = {8: 'lbu', 16: 'lhu', 32: 'lwu', 64: 'ld'}[sew]
-    int_store = {8: 'sb', 16: 'sh', 32: 'sw', 64: 'sd'}[sew]
 
     lines.append(f"# vsll.vi {vd}, {vs2}, {uimm} (256-bit mode, SEW={sew})")
     lines.append(f"# Semantic: {vd}[i] = {vs2}[i] << {uimm}")
@@ -1810,7 +1808,6 @@ def _build_vmv_x_s_lines(context) -> AssemblyBuilderOutput:
     state = context.state
     allocator = context.layout
     lines = []
-    mask_suffix = ""
     operands = insn.operands
     if len(operands) < 2:
         raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
@@ -1819,7 +1816,6 @@ def _build_vmv_x_s_lines(context) -> AssemblyBuilderOutput:
     vs2 = operands[1]
 
     sew = state.sew
-    elem_bytes = sew // 8
     vs2_off = allocator.get_offset(vs2)
 
     temps = context.temp_register_allocator
@@ -1843,112 +1839,3 @@ def _build_vmv_x_s_lines(context) -> AssemblyBuilderOutput:
     if writes_state_base:
         return AssemblyFragments(tuple(lines), (f"    mv      {rd}, {result_reg}",))
     return lines
-
-
-
-def _emit_vmv_whole_register(
-    insn: RVInstruction,
-    state: StateTracker,
-    allocator: SimulatedStateLayout,
-    new_label,
-    nf: int,
-) -> List[str]:
-    """复制 nf 个连续 simulated vector register, 不依赖 vl/vtype。"""
-    lines = []
-    mask_suffix = ""
-    operands = insn.operands
-    if len(operands) < 2:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = operands[0]
-    vs2 = operands[1]
-
-    total_bytes = nf * allocator.vreg_size
-    chunk_bytes = 32
-    num_chunks = total_bytes // chunk_bytes
-
-    vd_base_off = allocator.get_offset(vd)
-    vs2_base_off = allocator.get_offset(vs2)
-
-    vtemps = VRegTempAllocator(insn)
-    temp_vreg = vtemps.alloc_vreg()
-
-    temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
-    vs2_ptr = temps.alloc_gpr()
-    vd_ptr = temps.alloc_gpr()
-    chunk_count = temps.alloc_gpr()
-
-    lines.append(f"# vmv{nf}r.v {vd}, {vs2} (256-bit mode)")
-    lines.append(f"# Semantic: copy {total_bytes} bytes from {vs2} to {vd} ({nf} whole vreg)")
-    lines.append("")
-
-    lines.append(f"    li      {vs2_ptr}, {vs2_base_off:#x}")
-    lines.append(f"    add     {vs2_ptr}, t6, {vs2_ptr}            # {vs2_ptr} = &{vs2}")
-    lines.append(f"    li      {vd_ptr}, {vd_base_off:#x}")
-    lines.append(f"    add     {vd_ptr}, t6, {vd_ptr}             # {vd_ptr} = &{vd}")
-    lines.append("")
-
-    lines.append(f"    li      {chunk_count}, {num_chunks}")
-    main_loop = new_label(f"vmv{nf}r_main")
-    after_main = new_label(f"vmv{nf}r_after")
-
-    lines.append(f"    # --- 主循环: 每块 {chunk_bytes} 字节, 共 {num_chunks} 块 ---")
-    lines.append(f"{main_loop}:")
-    lines.append(f"    vsetivli zero, 8, e32, m1, ta, ma")
-    lines.append("")
-    lines.append(f"    vle32.v {temp_vreg}, ({vs2_ptr})               # 从 {vs2} 加载 32 字节")
-    lines.append(f"    vse32.v {temp_vreg}, ({vd_ptr})                # 写回 {vd}")
-    lines.append("")
-    lines.append(f"    addi    {vs2_ptr}, {vs2_ptr}, {chunk_bytes}")
-    lines.append(f"    addi    {vd_ptr}, {vd_ptr}, {chunk_bytes}")
-    lines.append(f"    addi    {chunk_count}, {chunk_count}, -1")
-    lines.append(f"    bnez    {chunk_count}, {main_loop}")
-    lines.append(f"{after_main}:")
-
-    return lines
-
-
-
-def _build_vmv1r_v_lines(context) -> list[str]:
-    """翻译 vmv1r.v 指令 (1 个整向量寄存器移动, 256-bit 模式)。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vmv_whole_register(insn, state, allocator, new_label, nf=1)
-
-
-
-def _build_vmv2r_v_lines(context) -> list[str]:
-    """
-    翻译 vmv2r.v 指令 (256-bit 模式)
-
-    格式: vmv2r.v vd, vs2
-    语义: 复制 2 个连续向量寄存器 (256 字节) 从 vs2..vs2+1 到 vd..vd+1
-    :return: 生成的汇编代码行列表
-    """
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vmv_whole_register(insn, state, allocator, new_label, nf=2)
-
-
-
-def _build_vmv4r_v_lines(context) -> list[str]:
-    """翻译 vmv4r.v 指令 (4 个整向量寄存器移动, 256-bit 模式)。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vmv_whole_register(insn, state, allocator, new_label, nf=4)
-
-
-
-def _build_vmv8r_v_lines(context) -> list[str]:
-    """翻译 vmv8r.v 指令 (8 个整向量寄存器移动, 256-bit 模式)。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vmv_whole_register(insn, state, allocator, new_label, nf=8)

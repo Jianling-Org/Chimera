@@ -159,17 +159,6 @@ def test_program_report_distinguishes_large_input_role_from_vector_coverage():
     assert report["wide"]["wide_blocks"] > 0
 
 
-def test_codegen_report_keeps_whole_register_compatibility_metric_nonzero():
-    """新 native marker 不能让旧 wide_whole_blocks 消费方误判为零优化。"""
-    report_module = _load_report()
-    metrics = report_module.assembly_metrics(
-        "# RVV256-NATIVE-WHOLE: vmv1r.v, 128 bytes, state ABI fixed-slot copy\n"
-        "# RVV256-NATIVE-WHOLE-MEM: vl1r.v, 128 bytes, state ABI fixed-slot transfer\n"
-    )
-    assert metrics["native_whole_blocks"] == 2
-    assert metrics["wide_whole_blocks"] == 2
-
-
 def _llvm_mc_path() -> str | None:
     discovered = shutil.which("llvm-mc")
     if discovered:

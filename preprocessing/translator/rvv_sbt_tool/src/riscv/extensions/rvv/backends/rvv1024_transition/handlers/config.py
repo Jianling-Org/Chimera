@@ -16,19 +16,22 @@ from __future__ import annotations
 
 from typing import List
 
-from riscv.extensions.rvv.analysis.model import LEGAL_LMULS
+from riscv.frontend.literals import parse_integer_literal
 from riscv.extensions.rvv.translation.contracts import InstructionValidationError
-from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
 from riscv.extensions.rvv.runtime.access import emit_clear_vstart
 from riscv.extensions.rvv.analysis.config import StateTracker
+
 from riscv.extensions.rvv.translation.vtype_decode import emit_vlmax_from_vtype
 
-from riscv.extensions.rvv.backends.rvv1024_transition.operands import _validate_source_profile
+from riscv.extensions.rvv.backends.rvv1024_transition.operands import _validate_source_profile, SUPPORTED_SEW, SUPPORTED_LMUL
 
 
 # 本后端一期的输入合同。目标硬件 VLENB=128 的检查由入口 guard 负责；
 # 这里仅定义客体可见的源端 VLENB，避免误把目标机宽度混入源语义计算。
-from riscv.extensions.rvv.backends.rvv1024_transition.state_view import SOURCE_VLENB
+from riscv.extensions.rvv.backends.rvv1024_transition.state_view import (
+    SOURCE_VLENB, CSR_OFFSETS, emit_csr_address, emit_load_csr, emit_store_csr,
+)
+
 
 def _snapshot_state(state: StateTracker) -> tuple:
     """保存静态状态，保证拒绝配置时不会污染后续指令的翻译判断。"""
@@ -54,23 +57,6 @@ def _restore_state(state: StateTracker, snapshot: tuple) -> None:
         state.vma,
         state.config_str,
     ) = snapshot
-
-
-
-
-
-def _emit_store_csr(lines: List[str], addr_reg: str, value_reg: str, offset: int, name: str) -> None:
-    """把 ``value_reg`` 写入状态块中的一个固定 CSR 槽位。"""
-    lines.append(f"    li      {addr_reg}, {offset:#x}")
-    lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-    lines.append(f"    sd      {value_reg}, 0({addr_reg})              # CSR.{name}")
-
-
-def _emit_load_csr(lines: List[str], addr_reg: str, value_reg: str, offset: int, name: str) -> None:
-    """从状态块读取一个固定 CSR 槽位。"""
-    lines.append(f"    li      {addr_reg}, {offset:#x}")
-    lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-    lines.append(f"    ld      {value_reg}, 0({addr_reg})              # CSR.{name}")
 
 
 def _build_vsetvli_lines(context) -> list[str]:
@@ -101,6 +87,7 @@ def _build_vsetvli_lines(context) -> list[str]:
     rd_is_zero = rd in ("zero", "x0")
     rs1_is_zero = rs1 in ("zero", "x0")
 
+    preferred_vtype = state.get_vtype_value() & ~0xc0
     snapshot = _snapshot_state(state)
     state.update(insn)
     try:
@@ -114,55 +101,67 @@ def _build_vsetvli_lines(context) -> list[str]:
     lines: List[str] = [
         f"    # 源 RVV256 vsetvli: {insn.op_str} (VLMAX={vlmax})",
     ]
-
     try:
         temps = context.temp_register_allocator
         value_reg = temps.alloc_gpr()
-        result_reg = temps.alloc_gpr()
+        result_reg = value_reg
         addr_reg = temps.alloc_gpr()
 
         # x0,x0 是唯一需要读取旧 vtype 的情况。此时 VLMAX 由运行时旧值
         # 推导，不能以翻译期静态状态替代，否则跨 CFG 入口会误判。
         if rs1_is_zero and rd_is_zero:
-            old_vtype = temps.alloc_gpr()
-            old_vlmax = temps.alloc_gpr()
-            sew_reg = temps.alloc_gpr()
-            base_reg = temps.alloc_gpr()
-            lmul_reg = temps.alloc_gpr()
-            tmp_reg = temps.alloc_gpr()
+            old_vtype = value_reg
             invalid_label = new_label("vsetvli_x0_x0_invalid_vlmax")
             check_done_label = new_label("vsetvli_x0_x0_check_done")
-
-            lines.append("    # x0,x0：新旧 VLMAX 必须相同，VL 才可保持")
-            _emit_load_csr(lines, addr_reg, old_vtype, CSR_OFFSETS["vtype"], "vtype(旧)")
-            emit_vlmax_from_vtype(lines, source_vlenb=SOURCE_VLENB, vtype_reg=old_vtype, out_reg=old_vlmax, sew_reg=sew_reg, base_reg=base_reg, lmul_reg=lmul_reg, tmp_reg=tmp_reg, invalid_label=invalid_label, new_label=new_label, prefix="vsetvli_x0_x0_old_vlmax")
-            lines.append(f"    li      {tmp_reg}, {vlmax}              # 新 VLMAX")
-            lines.append(f"    bne     {old_vlmax}, {tmp_reg}, {invalid_label}")
-            lines.append(f"    j       {check_done_label}")
+            emit_load_csr(lines, old_vtype, addr_reg, "vtype")
+            # Keep vill and reserved bits in the comparison; only ta/ma are irrelevant.
+            lines.append(f"    andi    {old_vtype}, {old_vtype}, -193")
+            matching_vtypes = []
+            for candidate_sew in sorted(SUPPORTED_SEW):
+                for candidate_lmul in sorted(SUPPORTED_LMUL):
+                    candidate = StateTracker(vlenb=SOURCE_VLENB)
+                    candidate.sew, candidate.lmul = candidate_sew, candidate_lmul
+                    candidate.vta = candidate.vma = 0
+                    if candidate.get_vlmax() == vlmax:
+                        matching_vtypes.append(candidate.get_vtype_value())
+            # The linear state is only a branch-order hint; every legal runtime value remains checked.
+            matching_vtypes.sort(key=lambda value: value != preferred_vtype)
+            previous = 0
+            for value in matching_vtypes:
+                # Each failed comparison leaves old_vtype XOR value, while
+                # addr_reg retains the CSR page for the following commit.
+                if value != previous:
+                    lines.append(f"    xori    {old_vtype}, {old_vtype}, {previous ^ value}")
+                lines.append(f"    beqz    {old_vtype}, {check_done_label}")
+                previous = value
             lines.append(f"{invalid_label}:")
-            lines.append("    ebreak                              # 保留的 x0,x0 配置组合")
+            lines.append("    ebreak                              # Reserved x0,x0 configuration")
             lines.append(f"{check_done_label}:")
 
         # 每种合法 AVL 形式都更新 vtype；保留源端 ta/ma 位，不能把目标临时
         # 执行采用的 tu,mu 策略写回为客体可见的 vtype。
-        emit_clear_vstart(lines, addr_reg)
+        if not (rs1_is_zero and rd_is_zero):
+            emit_csr_address(lines, addr_reg, "vstart")
+        lines.append(f"    sd      zero, 0({addr_reg})              # CSR.vstart = 0 after vset")
         lines.append(f"    li      {value_reg}, {vtype_value:#x}       # 源 CSR.vtype")
-        _emit_store_csr(lines, addr_reg, value_reg, CSR_OFFSETS["vtype"], "vtype")
+        vtype_offset = CSR_OFFSETS["vtype"] - CSR_OFFSETS["vstart"]
+        lines.append(f"    sd      {value_reg}, {vtype_offset}({addr_reg})       # 源 CSR.vtype")
 
         if rs1_is_zero and rd_is_zero:
             lines.append("    # rs1=x0 且 rd=x0：CSR.vl 保持原值")
         elif rs1_is_zero:
             lines.append(f"    li      {result_reg}, {vlmax}           # VL = VLMAX")
-            _emit_store_csr(lines, addr_reg, result_reg, CSR_OFFSETS["vl"], "vl")
+            vl_offset = CSR_OFFSETS["vl"] - CSR_OFFSETS["vstart"]
+            lines.append(f"    sd      {result_reg}, {vl_offset}({addr_reg})       # 源 CSR.vl")
             lines.append(f"    mv      {rd}, {result_reg}              # rd = VL")
         else:
             skip_label = new_label("vsetvli_min_done")
             lines.append(f"    li      {value_reg}, {vlmax}            # VLMAX")
-            lines.append(f"    mv      {result_reg}, {value_reg}")
             lines.append(f"    bltu    {value_reg}, {rs1}, {skip_label}")
             lines.append(f"    mv      {result_reg}, {rs1}")
             lines.append(f"{skip_label}:")
-            _emit_store_csr(lines, addr_reg, result_reg, CSR_OFFSETS["vl"], "vl")
+            vl_offset = CSR_OFFSETS["vl"] - CSR_OFFSETS["vstart"]
+            lines.append(f"    sd      {result_reg}, {vl_offset}({addr_reg})       # 源 CSR.vl")
             if not rd_is_zero:
                 lines.append(f"    mv      {rd}, {result_reg}              # rd = VL")
     except ValueError as error:
@@ -192,7 +191,7 @@ def _build_vsetivli_lines(context) -> list[str]:
     uimm_text = str(operands[1]).strip()
     rd_is_zero = rd in ("zero", "x0")
     try:
-        uimm = int(uimm_text, 16) if uimm_text.lower().startswith("0x") else int(uimm_text)
+        uimm = parse_integer_literal(uimm_text)
     except ValueError as error:
         raise InstructionValidationError(
             insn, f"invalid uimm for vsetivli: {insn.op_str}"
@@ -219,22 +218,18 @@ def _build_vsetivli_lines(context) -> list[str]:
     try:
         temps = context.temp_register_allocator
         value_reg = temps.alloc_gpr()
-        imm_reg = temps.alloc_gpr()
-        result_reg = temps.alloc_gpr()
+        result_reg = value_reg
         addr_reg = temps.alloc_gpr()
 
-        emit_clear_vstart(lines, addr_reg)
+        emit_csr_address(lines, addr_reg, "vstart")
+        lines.append(f"    sd      zero, 0({addr_reg})              # CSR.vstart = 0 after vset")
         lines.append(f"    li      {value_reg}, {vtype_value:#x}       # 源 CSR.vtype")
-        _emit_store_csr(lines, addr_reg, value_reg, CSR_OFFSETS["vtype"], "vtype")
+        vtype_offset = CSR_OFFSETS["vtype"] - CSR_OFFSETS["vstart"]
+        lines.append(f"    sd      {value_reg}, {vtype_offset}({addr_reg})       # 源 CSR.vtype")
 
-        lines.append(f"    li      {value_reg}, {vlmax}            # VLMAX")
-        lines.append(f"    li      {imm_reg}, {uimm}               # AVL 立即数")
-        lines.append(f"    mv      {result_reg}, {value_reg}")
-        skip_label = new_label("vsetivli_min_done")
-        lines.append(f"    bltu    {value_reg}, {imm_reg}, {skip_label}")
-        lines.append(f"    mv      {result_reg}, {imm_reg}")
-        lines.append(f"{skip_label}:")
-        _emit_store_csr(lines, addr_reg, result_reg, CSR_OFFSETS["vl"], "vl")
+        lines.append(f"    li      {result_reg}, {min(uimm, vlmax)}           # VL = min(uimm, VLMAX)")
+        vl_offset = CSR_OFFSETS["vl"] - CSR_OFFSETS["vstart"]
+        lines.append(f"    sd      {result_reg}, {vl_offset}({addr_reg})       # 源 CSR.vl")
         if not rd_is_zero:
             lines.append(f"    mv      {rd}, {result_reg}              # rd = VL")
     except ValueError as error:
@@ -295,7 +290,7 @@ def _build_vsetvl_lines(context) -> list[str]:
         # 后续提前写入 rs2 而破坏检查对象。
         if keep_vl:
             assert old_vtype is not None and old_vlmax is not None
-            _emit_load_csr(lines, addr_reg, old_vtype, CSR_OFFSETS["vtype"], "vtype(旧)")
+            emit_load_csr(lines, old_vtype, addr_reg, "vtype")
             emit_vlmax_from_vtype(lines, source_vlenb=SOURCE_VLENB, vtype_reg=old_vtype, out_reg=old_vlmax, sew_reg=sew_or_vl, base_reg=addr_reg, lmul_reg=lmul_reg, tmp_reg=tmp_reg, invalid_label=invalid_label, new_label=new_label, prefix="vsetvl_old_vlmax")
 
         lines.append(f"    bltz    {rs2}, {invalid_label}              # 输入 vtype 的 vill 置位")
@@ -313,7 +308,7 @@ def _build_vsetvl_lines(context) -> list[str]:
 
         # vtype 是客体可见的 CSR，保留 rs2 中原始 ta/ma 位；目标临时 vtype
         # 由具体向量 handler 另行设置为 tu,mu，不能污染这里的值。
-        _emit_store_csr(lines, addr_reg, rs2, CSR_OFFSETS["vtype"], "vtype")
+        emit_store_csr(lines, rs2, addr_reg, "vtype")
 
         lines.append(f"    li      {addr_reg}, {SOURCE_VLENB}")
         lines.append(
@@ -336,7 +331,7 @@ def _build_vsetvl_lines(context) -> list[str]:
             lines.append(f"    bne     {old_vlmax}, {vlmax_reg}, {invalid_label}")
 
         if keep_vl:
-            _emit_load_csr(lines, addr_reg, sew_or_vl, CSR_OFFSETS["vl"], "vl(保持)")
+            emit_load_csr(lines, sew_or_vl, addr_reg, "vl")
         elif rs1_is_zero:
             lines.append(f"    mv      {sew_or_vl}, {vlmax_reg}            # VL = VLMAX")
         else:
@@ -347,7 +342,7 @@ def _build_vsetvl_lines(context) -> list[str]:
             lines.append(f"{min_done_label}:")
 
         if not keep_vl:
-            _emit_store_csr(lines, addr_reg, sew_or_vl, CSR_OFFSETS["vl"], "vl")
+            emit_store_csr(lines, sew_or_vl, addr_reg, "vl")
         emit_clear_vstart(lines, addr_reg)
         if not rd_is_zero:
             lines.append(f"    mv      {rd}, {sew_or_vl}              # rd = VL")
@@ -356,9 +351,9 @@ def _build_vsetvl_lines(context) -> list[str]:
         lines.append(f"{invalid_label}:")
         lines.append(f"    li      {tmp_reg}, 1")
         lines.append(f"    slli    {tmp_reg}, {tmp_reg}, 63         # RV64 vill")
-        _emit_store_csr(lines, addr_reg, tmp_reg, CSR_OFFSETS["vtype"], "vtype(vill)")
+        emit_store_csr(lines, tmp_reg, addr_reg, "vtype")
         lines.append(f"    li      {sew_or_vl}, 0")
-        _emit_store_csr(lines, addr_reg, sew_or_vl, CSR_OFFSETS["vl"], "vl(非法 vtype)")
+        emit_store_csr(lines, sew_or_vl, addr_reg, "vl")
         emit_clear_vstart(lines, addr_reg)
         if not rd_is_zero:
             lines.append(f"    mv      {rd}, {sew_or_vl}")

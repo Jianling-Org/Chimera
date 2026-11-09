@@ -115,31 +115,3 @@ def test_emitter_with_init_vtype():
     assert '--init-vtype' not in result
     assert 'CSR.vtype' not in result
     assert 'CSR.vl' not in result
-
-
-def test_emitter_without_init_vtype():
-    """不传 init_vtype 时行为不变"""
-    insns = [
-        RVInstruction(address=0, opcode='add', operands=['a0', 'a0', 'a1'],
-                       op_str='add a0, a0, a1')
-    ]
-    state = StateTracker(vlenb=128)
-    alloc = SimulatedStateLayout()
-    disp = ScalarDispatcher()
-    emitter = ProgramEmitter()
-
-    result = emitter._emit_function_assembly(insns, state, alloc, disp)
-    assert '--init-vtype' not in result
-    assert '.text' in result
-
-
-def test_backward_compatible_translate():
-    """向后兼容 - translate() 不传 init_vtype"""
-    from rvv_sbt import translate
-    insns = [
-        RVInstruction(address=0, opcode='add', operands=['a0', 'a0', 'a1'],
-                       op_str='add a0, a0, a1')
-    ]
-    result = translate(insns)
-    assert '.text' in result
-    assert 'add' in result

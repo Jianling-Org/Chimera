@@ -17,7 +17,7 @@ def test_exact_dispatch_metadata_after_complete_register_restoration(command,reg
     assert label in output
     before,after=output.split(label)
     assert before.rfind('ld      ra,') > before.rfind('addi    sp, sp,')
-    assert after.startswith('\n    # Unsupported no-link indirect target remap\n    ebreak')
+    assert after.startswith('\n    ebreak\n')
     assert '.quad .Lchimera_no_link_1000\n    .quad 320\n    .quad 296\n    .quad 4096' in after
     legacy='\n'.join(emitter.emit_program_scalar(insn,insn.operands,'main_original_base_addr',**args))
     assert label not in legacy
@@ -35,6 +35,8 @@ def test_program_exports_variant_scoped_table_and_text_only_omits_it(direction):
     assert 'chimera_test_variant_no_link_count:' in output
     assert 'chimera_test_variant_no_link_abi:' in output
     assert '.quad .Lchimera_no_link_1000' in output
+    if direction == 2:
+        assert ''.join(reverse(program, lib_name='test_variant', stream=True)) == output
     text=translate(program,lib_name='test_variant',text_only=True)
     assert 'chimera_no_link' not in text
 

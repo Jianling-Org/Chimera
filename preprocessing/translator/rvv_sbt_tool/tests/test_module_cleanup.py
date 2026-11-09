@@ -3,6 +3,7 @@
 import ast
 from dataclasses import fields, replace
 from pathlib import Path
+import re
 
 import pytest
 
@@ -66,8 +67,18 @@ def test_transition_guard_remains_inside_lowering_clobber_capture():
     assembly = '\n'.join(result.assembly_lines)
     assert assembly.index('bne') < assembly.index('vadd.vv v')
     assert 'csrw    vcsr' in assembly
-    assert '源 CSR.vstart = 0' in assembly
-    assert not hasattr(backend, '_emit_guarded_block')
+    page = re.search(r'li\s+(\w+),\s*0x1000\n\s*add\s+\1,\s*t6,\s*\1', assembly)
+    assert page
+    guard = re.search(
+        rf'ld\s+(\w+),\s*0\({page[1]}\).*CSR.vstart\n'
+        r'\s*beqz\s+\1,\s*(\S+)[^\n]*\n'
+        r'\.L_rvv1024_profile_reject_\d+:\n\s*ebreak[^\n]*\n\2:',
+        assembly,
+    )
+    assert guard and guard.end() < assembly.index('csrw    vcsr')
+    assert {guard[1], page[1]} <= result.clobbered_gprs
+    assert not re.search(r'^\s*sd\s+zero,', assembly, re.M)
+    assert 'Guarded zero source vstart remains zero' in assembly
 
 
 def test_conservative_masked_vfnmsac_rejects_before_using_unallocated_mask_temps():
@@ -191,16 +202,15 @@ def test_duplicate_function_names_keep_distinct_address_based_targets():
 @pytest.mark.parametrize('entry', ['translate', 'translate_function', 'translate_program'])
 def test_transition_public_entries_validate_direction_once(monkeypatch, entry):
     import rvv_sbt_rvv1024 as translator
-    import riscv.extensions.rvv.backends.rvv1024_transition.backend as backend
 
-    original_lookup = backend.geometry_for_direction
+    original_profile = translator.make_transition_profile
     directions = []
 
-    def counted_lookup(source, target):
-        directions.append((source, target))
-        return original_lookup(source, target)
+    def counted_profile(**kwargs):
+        directions.append((kwargs['source_vlenb'], kwargs['target_vlenb']))
+        return original_profile(**kwargs)
 
-    monkeypatch.setattr(backend, 'geometry_for_direction', counted_lookup)
+    monkeypatch.setattr(translator, 'make_transition_profile', counted_profile)
     instructions = AsmParser().parse_string('vadd.vv v8, v16, v24')
     function = RVFunction('vector', 0, instructions)
     source = {

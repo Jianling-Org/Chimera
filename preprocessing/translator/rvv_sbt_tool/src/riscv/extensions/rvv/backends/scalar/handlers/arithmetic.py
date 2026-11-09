@@ -12,6 +12,7 @@ RVV 算术指令翻译模块
 """
 
 from typing import List
+from riscv.frontend.literals import parse_integer_literal
 from riscv.extensions.rvv.translation.contracts import InstructionValidationError
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
 
@@ -74,7 +75,7 @@ def _get_float_instr(suffix: str, sew: int) -> str:
             'div': 'fdiv.d',
             'sqrt': 'fsqrt.d',
         }
-    return instr_map.get(suffix, 'fld')
+    return instr_map[suffix]
 
 
 
@@ -1111,14 +1112,7 @@ def _build_vmv_v_i_lines(context) -> list[str]:
     element_size = state.sew // 8
     store_instr = _get_int_instr(state.sew, 'store')
 
-    try:
-        raw_imm = int(str(imm), 0)
-    except ValueError:
-        raise InstructionValidationError(insn, f"Invalid immediate for {insn.opcode}: {insn.op_str}")
-
-    signed_imm = raw_imm & 0x1F
-    if signed_imm & 0x10:
-        signed_imm -= 0x20
+    signed_imm = _integer_immediate(imm)
 
     # `vmv.v.i` 没有标量寄存器输入，但仍然会用到多个 GPR temp，
     # 统一迁移后可以避免后续同类 handler 继续复制旧写法。
@@ -1184,9 +1178,6 @@ def _build_vmv_s_x_lines(context) -> list[str]:
     # 获取偏移量
     vd_offset = allocator.get_offset(vd)
     element_size = state.sew // 8
-
-    # 获取整数指令
-    store_instr = _get_int_instr(element_size * 8, 'store')
 
     # 生成注释
     lines.append(f"    # {insn.opcode}: {vd}[0] = {rs1}")
@@ -1430,7 +1421,7 @@ def _build_vadd_vi_lines(context) -> list[str]:
 
     # 解析立即数
     try:
-        imm_val = int(str(imm_str), 0)
+        imm_val = parse_integer_literal(imm_str)
     except ValueError:
         raise InstructionValidationError(insn, f"Invalid immediate for {insn.opcode}: {insn.op_str}")
 
@@ -1787,7 +1778,7 @@ def _emit_element_address(
 
 
 def _integer_immediate(operand: str, *, unsigned: bool = False) -> int:
-    value = int(operand, 0)
+    value = parse_integer_literal(operand)
     low, high = (0, 31) if unsigned else (-16, 15)
     if not low <= value <= high:
         raise ValueError(f"Immediate must be in [{low}, {high}]: {operand}")

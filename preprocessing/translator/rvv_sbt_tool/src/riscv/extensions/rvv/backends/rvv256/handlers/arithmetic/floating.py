@@ -20,6 +20,7 @@ from riscv.extensions.rvv.backends.rvv256.support import (
     _get_vse_instr,
     _emit_mask_setup,
     _emit_mask_extraction_chunk,
+    _emit_mask_extraction_tail,
 )
 
 from riscv.extensions.rvv.backends.rvv256.support import (
@@ -58,7 +59,6 @@ def _build_vfadd_vv_lines(context) -> list[str]:
     sew = state.sew
     chunk_n = _chunk_size(sew)
     c_bytes = _chunk_bytes()
-    elem_bytes = sew // 8
     shift_amt = {8: 5, 16: 4, 32: 3, 64: 2}[sew]
     mask = chunk_n - 1
 
@@ -255,9 +255,11 @@ def _emit_vfaddsub_vf(
     lines.append(f"    # --- 尾部 RVV chunk: 剩余 {tail_count} 个元素 ---")
     end_label = new_label(f"{label_base}_end")
     lines.append(f"    beqz    {tail_count}, {end_label}")
+    if is_masked:
+        _emit_mask_extraction_chunk(lines, sew, mask_bit_idx, v0_base, vl_reg, temp)
     lines.append(f"    vsetvli zero, {tail_count}, e{sew}, m1, ta, ma")
     lines.append(f"    {vle_instr} {vs2_vreg}, ({vs2_ptr})         # 加载 {vs2} tail")
-    lines.append(f"    {opcode} {vd_vreg}, {vs2_vreg}, {rs1}        # tail: {vd}[i] = {vs2}[i] {op_symbol} {rs1}")
+    lines.append(f"    {opcode} {vd_vreg}, {vs2_vreg}, {rs1}{mask_suffix}        # tail: {vd}[i] = {vs2}[i] {op_symbol} {rs1}")
     lines.append(f"    {vse_instr} {vd_vreg}, ({vd_ptr}){mask_suffix}          # 写回 {vd} tail")
     lines.append(f"{end_label}:")
 
@@ -906,7 +908,6 @@ def _build_vfsub_vv_lines(context) -> list[str]:
     sew = state.sew
     chunk_n = _chunk_size(sew)
     c_bytes = _chunk_bytes()
-    elem_bytes = sew // 8
     shift_amt = {8: 5, 16: 4, 32: 3, 64: 2}[sew]
     mask = chunk_n - 1
 
@@ -1030,7 +1031,6 @@ def _build_vfmul_vv_lines(context) -> list[str]:
     sew = state.sew
     chunk_n = _chunk_size(sew)
     c_bytes = _chunk_bytes()
-    elem_bytes = sew // 8
     shift_amt = {8: 5, 16: 4, 32: 3, 64: 2}[sew]
     mask = chunk_n - 1
 
@@ -1237,6 +1237,8 @@ def _build_vfdiv_vv_lines(context) -> list[str]:
     lines.append(f"    # --- 尾部 RVV chunk: 剩余 {tail_count} 个元素 ---")
     end_label = new_label("vfdiv_vv_end")
     lines.append(f"    beqz    {tail_count}, {end_label}")
+    if is_masked:
+        _emit_mask_extraction_chunk(lines, sew, mask_bit_idx, v0_base, vl_reg, temp)
     lines.append(f"    vsetvli zero, {tail_count}, e{sew}, m1, ta, ma")
     lines.append(f"    {vle_instr} {vs2_vreg}, ({vs2_ptr})         # 加载 {vs2} tail")
     lines.append(f"    {vle_instr} {vs1_vreg}, ({vs1_ptr})         # 加载 {vs1} tail")
@@ -1462,9 +1464,15 @@ def _build_vfneg_v_lines(context) -> list[str]:
     lines.append(f"    # --- 尾部标量回退: 剩余 {tail_count} 个元素 ---")
     lines.append(f"{tail_loop}:")
     lines.append(f"    beqz    {tail_count}, {end_label}")
+    if is_masked:
+        skip_tail = new_label("vfneg_v_skip_tail")
+        _emit_mask_extraction_tail(lines, mask_bit_idx, v0_base, vl_reg, temp, skip_tail)
     lines.append(f"    {load_instr:<8} ft0, 0({vs2_ptr})           # ft0 = {vs2}[i]")
     lines.append(f"    {neg_instr:<8} ft0, ft0                      # ft0 = -ft0")
     lines.append(f"    {store_instr:<8} ft0, 0({vd_ptr})           # {vd}[i] = ft0")
+    if is_masked:
+        lines.append(f"{skip_tail}:")
+        lines.append(f"    addi    {mask_bit_idx}, {mask_bit_idx}, 1")
     lines.append(f"    addi    {vs2_ptr}, {vs2_ptr}, {elem_bytes}")
     lines.append(f"    addi    {vd_ptr}, {vd_ptr}, {elem_bytes}")
     lines.append(f"    addi    {tail_count}, {tail_count}, -1")
@@ -1502,7 +1510,6 @@ def _build_vfnmsac_vf_lines(context) -> list[str]:
     sew = state.sew
     chunk_n = _chunk_size(sew)
     c_bytes = _chunk_bytes()
-    elem_bytes = sew // 8
     shift_amt = {8: 5, 16: 4, 32: 3, 64: 2}[sew]
     mask = chunk_n - 1
 
@@ -1846,7 +1853,8 @@ def _build_vfncvt_f_f_w_lines(context) -> list[str]:
     input_sew = output_sew * 2
 
     if output_sew not in (16, 32):
-        raise ValueError(
+        raise InstructionValidationError(
+            insn,
             f"vfncvt.f.f.w 当前仅支持输出 SEW=16/32 (e32->e16, e64->e32), "
             f"实际为 SEW={state.sew}"
         )
@@ -1967,7 +1975,8 @@ def _build_vfncvt_x_f_w_lines(context) -> list[str]:
     input_sew = output_sew * 2
 
     if output_sew not in (16, 32):
-        raise ValueError(
+        raise InstructionValidationError(
+            insn,
             f"vfncvt.x.f.w 当前仅支持输出 SEW=16/32, "
             f"实际为 SEW={state.sew}"
         )

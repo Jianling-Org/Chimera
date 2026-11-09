@@ -4,8 +4,10 @@ This directory extracts SpacemiT `gemm_kernel_i8i3k_m4` and compares native IME,
 the current optimized IME-to-RVV lowering, and the pinned original
 `ggml_gemm_q3_K_64x1_q8_K` RVV operator. There is one production translation
 strategy; the benchmark implementation selector chooses these three operators,
-not optimization versions. Current A100 evidence is in
-[CURRENT_RESULTS.md](CURRENT_RESULTS.md).
+not optimization versions. Historical measurements and reports are archived
+separately and are not part of this source distribution. Running the harness
+requires the actual inputs and target environment described below; a checkout
+alone does not reproduce past performance.
 
 ## Inputs and scope
 
@@ -44,8 +46,7 @@ python3 verify/ime_q3_gemm/prepare.py --out /path/to/build \
 ```
 
 Copy `bench.c`, `build.sh`, `run-board.sh`, `ime_native.S`, `ime_translated.S`,
-and `rvv_baseline.S` into the same isolated board directory. No password is
-stored in any script or artifact.
+and `rvv_baseline.S` into the same isolated board directory.
 
 ```sh
 sh build.sh
@@ -63,8 +64,8 @@ seeds (24 cases). Signed Q8 covers -128..127, Q3 covers -4..3, block scales
 cover -32..31, and global scales are finite signed binary powers. It checks the
 independent double reference with tolerance `2e-5*(1+abs(reference))`, exact
 native/translated output equality, read-only input hashes, buffer canaries and
-row-stride padding. Any failure prohibits timings. The reported cases all had
-zero error, stronger than the acceptance tolerance for this data set.
+row-stride padding. Any failure prohibits timings. These are the harness's
+acceptance conditions; the outcome must be established by the current run.
 
 Kernel timing uses CLOCK_MONOTONIC_RAW, five warm-up passes and fifty retained
 passes. All implementations use the same repetitions per pass; their order
@@ -76,7 +77,7 @@ OpenMP scheduling and input generation are not included.
 Fetch results, exit status, environment logs and per-symbol disassemblies, then:
 
 ```sh
-python3 verify/ime_q3_gemm/summarize.py verify/ime_q3_gemm/results
+python3 verify/ime_q3_gemm/summarize.py /path/to/results
 ```
 
 The summary refuses incomplete/failed runs, missing or duplicate samples,
@@ -85,10 +86,13 @@ counts. KDE uses Gaussian kernels and Scott bandwidth; it estimates the most
 common time, not an expectation or confidence interval. All retained samples,
 including slow ones, are used.
 
-## Historical full-matrix workload
+## Full-matrix workload with external inputs
 
-`prepare_full.py` verifies the SHA-256 of the historical 50-sample driver before
-adapting it. It preserves the four M=32 shapes, logical quantized data and seed,
+`prepare_full.py` requires an external historical harness directory and verifies
+the SHA-256 of its 50-sample driver before adapting it. That input bundle is not
+included here: it must contain `sbt-1024-20261009/repeat50-20261009/native.c`,
+`kernel.S`, `kernel.bin` and four `.ref` files. The adapter preserves the four
+M=32 shapes, logical quantized data and seed,
 the RVV packed inputs, PAD=16, static worker partition, LLVM OpenMP timed region,
 three warmup calls, pilot calibration to 0.1-second batches, and fifty samples.
 The original RVV machine-code blob and independent reference files are copied
@@ -99,7 +103,7 @@ python3 verify/ime_q3_gemm/prepare_full.py \
   --historical /path/to/operator-8c8t-v256 --out /path/to/full-build
 ```
 
-On the board, put the generated files, the already validated `ime_native.o` /
+On a target board, put the generated files, the separately built `ime_native.o` /
 `ime_translated.o`, and `run_full.py` in one isolated directory:
 
 ```sh
@@ -124,8 +128,21 @@ Fetch `full-results.json`, `full-done` and `full-manifest.json`, then run:
 python3 verify/ime_q3_gemm/summarize_full.py /path/to/results
 ```
 
-The full-size summary uses the historical Gaussian KDE + Scott bandwidth,
-4097-point peak bracketing and golden-section refinement. A100 core 8-15 results
-must be labeled separately from historical X100 core 0-7 results even though the
-workload and timing method match. No historical QEMU/scalar/translation columns
-are rerun or overwritten.
+The full-size summary uses Gaussian KDE + Scott bandwidth, 4097-point peak
+bracketing and golden-section refinement. Record the actual CPU range, VLEN,
+frequency, toolchain and input fingerprints with the results. Comparisons across
+target machines or source VLEN branches need separate labels even when the
+workload and timing method match.
+
+### Active measurement protocol revisions
+
+New small-harness records identify `slowest-calibration-v2`: automatic calibration
+uses the slowest of the three implementations to bound the common batch length.
+Explicit `--rounds` still overrides calibration. Record the protocol with each run.
+
+The full-matrix summary identifies its KDE search as `endpoint-brackets-v2`.
+Gaussian density, Scott bandwidth and all retained samples are unchanged; the
+search now includes modes closer to a boundary than one grid step. A KDE requires
+at least two positive finite samples. Duplicate packing observations are rejected.
+Timeout output and background environment-sampling errors remain available even
+when a run fails, and such runs never receive `full-done`.

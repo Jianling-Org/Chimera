@@ -16,7 +16,8 @@ from __future__ import annotations
 from typing import List, Sequence
 
 from riscv.extensions.rvv.backends.rvv1024_transition import state_view
-from riscv.extensions.rvv.analysis.model import LEGAL_LMULS, LMUL_TOKENS
+from riscv.extensions.rvv.backends.rvv1024_transition.entry import EntryVSet, EntryVSetResult
+from riscv.extensions.rvv.analysis.model import LMUL_TOKENS
 from riscv.extensions.rvv.analysis.config import StateTracker
 from riscv.extensions.rvv.translation.temps import TempRegisterAllocator, record_vreg_group
 from riscv.extensions.rvv.backends.rvv1024_transition.execution import (
@@ -37,7 +38,6 @@ from riscv.extensions.rvv.backends.rvv1024_transition.operands import (
 from riscv.extensions.rvv.backends.rvv1024_transition.operands import _validate_lmul
 
 
-_LEGAL_LMULS = LEGAL_LMULS
 
 
 
@@ -54,7 +54,7 @@ def _emit_mixed_width_write(
     description: str,
     immediate: int | None = None,
     mask_source: str | None = None,
-) -> List[str]:
+) -> List[str] | EntryVSetResult:
     """发射一个显式声明目的/源 LMUL 的转换闭环及可选 ``v0.t``。"""
     try:
         sew, _, lmul_token, _ = _source_shape(state)
@@ -63,7 +63,6 @@ def _emit_mixed_width_write(
             _validate_lmul(source_lmul, f"源 {source_vreg}")[1]
             for source_vreg, source_lmul in vector_sources
         ]
-        state_view
         requested_widths = [result_width, *source_widths]
         if mask_source is not None:
             requested_widths.append(1)
@@ -86,18 +85,19 @@ def _emit_mixed_width_write(
         f"# {description}; 每个 source/destination 组按各自 EMUL 精确 Pack。",
         "# 所有向量源先从 raw state 读取，随后以源 VL 执行并立即写回 vd。",
     ]
-    _emit_load_source_vl(lines,  vl_reg, address_reg)
     if native_opcode == "vzext.vf2" and mask_source is None and sew == 16 and state.lmul == 1:
         # Commit only active results so raw tail bytes need no old-vd preload.
         target_lmul = state.lmul * state_view.SOURCE_VLENB / state_view.TARGET_VLENB
-        _emit_execution_vsetvl(lines, vl_reg, sew, LMUL_TOKENS[target_lmul])
+        entry_vset = EntryVSet(vl_reg, address_reg, sew, LMUL_TOKENS[target_lmul], active_commit=True)
         for (source_vreg, _), temp_source in zip(vector_sources, temp_sources):
             state_view.emit_source_vreg_address(lines, address_reg, source_vreg)
             lines.append(f"    vle8.v {temp_source}, ({address_reg})")
         lines.append(f"    {native_opcode} {temp_vd}, {', '.join(temp_sources)}")
         state_view.emit_source_vreg_address(lines, address_reg, vd)
         lines.append(f"    vse{sew}.v {temp_vd}, ({address_reg})")
-        return lines
+        return EntryVSetResult(entry_vset, tuple(lines))
+
+    _emit_load_source_vl(lines, vl_reg, address_reg)
 
     _emit_pack_group(
         lines,
@@ -182,22 +182,17 @@ def _emit_extend(insn, state, allocator,  opcode: str, factor: int) -> List[str]
 
 def _emit_narrow(insn, state, allocator,  opcode: str, *, immediate: int | None = None) -> List[str]:
     """翻译窄化：当前 vtype 是窄目的，vs2 为两倍 EMUL 的宽源。"""
-    expected_operands = 3 if immediate is None else 3
+    expected_operands = 3
     operands = _unmasked_operands(insn, expected_operands)
     if operands is None:
         return _error(insn, f"{opcode} 仅支持无掩码固定操作数 form")
-    vd, vs2, *tail = operands
+    vd, vs2 = operands[:2]
     try:
         sew, lmul, _, _ = _source_shape(state)
         if sew not in (8, 16, 32):
             raise ValueError(f"{opcode} 只支持目的 SEW=e8/e16/e32，当前 e{sew}")
         source_lmul = lmul * 2.0
         _validate_lmul(source_lmul, "宽源")
-        actual_immediate = immediate
-        if actual_immediate is None:
-            # 无立即数窄化（vncvt/vfncvt）的 operands 恰好只有 vd, vs2；
-            # 调用方会走专用 wrapper，不会到这里的三操作数分支。
-            actual_immediate = None
     except ValueError as exc:
         return _error(insn, str(exc))
     return _emit_mixed_width_write(
@@ -209,7 +204,7 @@ def _emit_narrow(insn, state, allocator,  opcode: str, *, immediate: int | None 
         result_lmul=lmul,
         vector_sources=((vs2, source_lmul),),
         description=f"e{sew * 2}->e{sew} 窄化，vs2 EMUL={source_lmul:g}",
-        immediate=actual_immediate,
+        immediate=immediate,
     )
 
 
@@ -301,7 +296,6 @@ def _emit_widening_shift_left_vi(
             raise ValueError(f"vwsll.vi 只支持源 SEW=e8/e16/e32，当前 e{sew}")
         result_lmul = lmul * 2.0
         result_lmul_token, result_width = _validate_lmul(result_lmul, "宽目的")
-        state_view
         temp_vd, temp_vs2 = _allocate_vector_groups([result_width, source_width])
         temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
         vl_reg = temps.alloc_gpr()

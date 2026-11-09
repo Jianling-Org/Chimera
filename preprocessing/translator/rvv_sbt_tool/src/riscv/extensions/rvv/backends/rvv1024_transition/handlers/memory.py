@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import List
 
 from riscv.extensions.rvv.backends.rvv1024_transition import state_view
-from riscv.extensions.rvv.analysis.model import LEGAL_LMULS
+from riscv.extensions.rvv.backends.rvv1024_transition.entry import EntryVSet, EntryVSetResult
 from riscv.extensions.rvv.analysis.config import StateTracker
 from riscv.extensions.rvv.translation.temps import TempRegisterAllocator, record_vreg_group
 from riscv.extensions.rvv.backends.rvv1024_transition.execution import (
@@ -33,7 +33,6 @@ from riscv.extensions.rvv.backends.rvv1024_transition.operands import (
 )
 
 
-_LEGAL_LMULS = LEGAL_LMULS
 
 
 
@@ -44,7 +43,7 @@ def _emit_unit_load(
 
     *,
     eew: int,
-) -> List[str]:
+) -> List[str] | EntryVSetResult:
     """发射 unit-stride load，无掩码形式只写回活动元素。
 
     masked load 仍先 Pack 旧目的和源 mask，以固定 ``tu,mu`` 保留关闭 lane。
@@ -59,11 +58,14 @@ def _emit_unit_load(
         sew, lmul, lmul_token, _ = _source_shape(state)
         emul, group_width = _effective_lmul(lmul, sew, eew)
         execution_lmul_token = lmul_token
-        if mask_source is None and sew == 32 and lmul == 8:
+        if mask_source is None and (sew, lmul) in {(8, 0.5), (16, 1)}:
+            execution_lmul = lmul * state_view.SOURCE_VLENB / state_view.TARGET_VLENB
+            execution_lmul_token = "mf8" if sew == 8 else "mf4"
+            _, group_width = _effective_lmul(execution_lmul, sew, eew)
+        elif mask_source is None and sew == 32 and lmul == 8:
             # Source e32/m8 has 64 lanes, which fit target e32/m2.
             execution_lmul_token = "m2"
             _, group_width = _effective_lmul(2, sew, eew)
-        state_view
         requested_widths = [group_width]
         if mask_source is not None:
             requested_widths.append(1)
@@ -82,7 +84,13 @@ def _emit_unit_load(
     ]
     # 运行时 VL 属于源 RVV256 状态；helper 通过 new_label 的 state_view
     # 读取固定 CSR 槽位，不能误从当前目标硬件 CSR 读取。
-    _emit_load_source_vl(lines,  vl_reg, address_reg)
+    entry_vset = (
+        EntryVSet(vl_reg, address_reg, sew, execution_lmul_token, active_commit=False)
+        if mask_source is None and eew == 8
+        and (sew, lmul) in {(8, 0.5), (16, 1)} else None
+    )
+    if entry_vset is None:
+        _emit_load_source_vl(lines, vl_reg, address_reg)
     if mask_source is not None:
         _emit_pack_group(
             lines, temp_vd, address_reg, vd, emul,
@@ -94,7 +102,8 @@ def _emit_unit_load(
         )
         record_vreg_group("v0", 1)
         lines.append(f"    vmv1r.v v0, {temp_mask}                 # 载入源 v0.t 执行掩码")
-    _emit_execution_vsetvl(lines, vl_reg, sew, execution_lmul_token)
+    if entry_vset is None:
+        _emit_execution_vsetvl(lines, vl_reg, sew, execution_lmul_token)
     mask_suffix = ", v0.t" if mask_source is not None else ""
     lines.append(f"    vle{eew}.v   {temp_vd}, {address}{mask_suffix}")
     if mask_source is None:
@@ -106,6 +115,8 @@ def _emit_unit_load(
             lines, temp_vd, address_reg, vd, emul,
             transfer_avl_reg,
         )
+    if entry_vset is not None:
+        return EntryVSetResult(entry_vset, tuple(lines))
     return lines
 
 
@@ -129,7 +140,6 @@ def _emit_unit_store(
     try:
         sew, lmul, lmul_token, _ = _source_shape(state)
         emul, group_width = _effective_lmul(lmul, sew, eew)
-        state_view
         requested_widths = [group_width]
         if mask_source is not None:
             requested_widths.append(1)
@@ -191,7 +201,6 @@ def _emit_strided_load(
     try:
         sew, lmul, lmul_token, _ = _source_shape(state)
         emul, group_width = _effective_lmul(lmul, sew, eew)
-        state_view
         requested_widths = [group_width]
         if mask_source is not None:
             requested_widths.append(1)
@@ -256,7 +265,6 @@ def _emit_strided_store(
     try:
         sew, lmul, lmul_token, _ = _source_shape(state)
         emul, group_width = _effective_lmul(lmul, sew, eew)
-        state_view
         requested_widths = [group_width]
         if mask_source is not None:
             requested_widths.append(1)
@@ -320,7 +328,6 @@ def _emit_unordered_indexed_load(
     try:
         sew, source_lmul, lmul_token, group_width = _source_shape(state)
         index_emul, index_width = _effective_lmul(source_lmul, sew, index_eew)
-        state_view
         temp_vd, temp_index = _allocate_vector_groups([group_width, index_width])
         temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
         vl_reg = temps.alloc_gpr()
@@ -392,7 +399,6 @@ def _emit_segment_memory(
                 f"NF={field_count} 与 EMUL={emul:g} 需要 {field_count * field_width} 个物理寄存器，超出 RVV segment 上限"
             )
         source_fields = _segment_field_registers(first_vreg, field_width, field_count)
-        state_view
         temp_fields = _allocate_vector_groups([field_width] * field_count)
         temp_numbers = [int(temp[1:]) for temp in temp_fields]
         expected_numbers = [temp_numbers[0] + index * field_width for index in range(field_count)]
@@ -453,7 +459,6 @@ def _emit_vsm(
         return _error(insn, "vsm.v 只支持无掩码 vs3, (rs1) form")
     vs3, address = operands
     try:
-        state_view
         (temp_vs3,) = _allocate_vector_groups([1])
         temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
         vl_reg = temps.alloc_gpr()
@@ -488,13 +493,12 @@ def _emit_whole_move(insn,  factor: int) -> List[str]:
         return _error(insn, "整寄存器 move 只接受无掩码 vd, vs2")
     vd, vs2 = operands
     try:
-        state_view
         # N 个源物理寄存器是 N*32B；目标 e8 transfer 至多用 m2。
         transfer_width = 1 if factor <= 4 else 2
         (temp,) = _allocate_vector_groups([transfer_width])
         temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
         address_reg = temps.alloc_gpr()
-        avl_reg = temps.alloc_gpr()
+        avl_reg = temps.alloc_gpr() if factor == 8 else None
     except (ValueError, TypeError) as exc:
         return _error(insn, str(exc))
 
@@ -502,8 +506,16 @@ def _emit_whole_move(insn,  factor: int) -> List[str]:
         f"# {insn.opcode} {insn.op_str}: 复制 {factor} 个 RVV256 物理寄存器",
         "# 不使用目标 vlNr/vsNr：它们会错误搬运 128B/寄存器。",
     ]
-    _emit_pack_group(lines,  temp, address_reg, vs2, float(factor), avl_reg)
-    _emit_unpack_group(lines,  temp, address_reg, vd, float(factor), avl_reg)
+    if factor <= 4:
+        eew, lmul = {1: (16, "mf4"), 2: (32, "mf2"), 4: (64, "m1")}[factor]
+        lines.append(f"    vsetivli zero, 16, e{eew}, {lmul}, tu, mu")
+        state_view.emit_source_vreg_address(lines, address_reg, vs2)
+        lines.append(f"    vle{eew}.v {temp}, ({address_reg})")
+        state_view.emit_source_vreg_address(lines, address_reg, vd)
+        lines.append(f"    vse{eew}.v {temp}, ({address_reg})")
+    else:
+        _emit_pack_group(lines, temp, address_reg, vs2, float(factor), avl_reg)
+        _emit_unpack_group(lines, temp, address_reg, vd, float(factor), avl_reg)
     return lines
 
 
@@ -532,7 +544,6 @@ def _emit_whole_register_memory(
         return _error(insn, f"whole-register {role} 只支持无掩码 vreg, (rs1) form")
     vreg, address = operands
     try:
-        state_view
         transfer_width = 1 if factor <= 4 else 2
         (temp,) = _allocate_vector_groups([transfer_width])
         temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))

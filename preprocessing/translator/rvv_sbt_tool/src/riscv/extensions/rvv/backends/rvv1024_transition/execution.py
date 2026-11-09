@@ -6,8 +6,11 @@ from typing import Callable, List, Sequence
 from riscv.extensions.rvv.analysis.model import LMUL_TOKENS
 from riscv.extensions.rvv.translation.lowering import AssemblyFragments
 from riscv.extensions.rvv.analysis.config import StateTracker
-from riscv.extensions.rvv.translation.temps import TempRegisterAllocator, record_vreg_group
+from riscv.extensions.rvv.translation.temps import (
+    TempRegisterAllocationError, TempRegisterAllocator, record_vreg_group,
+)
 from riscv.extensions.rvv.backends.rvv1024_transition import state_view
+from riscv.extensions.rvv.backends.rvv1024_transition.entry import EntryVSet, EntryVSetResult
 from riscv.extensions.rvv.backends.rvv1024_transition.temp_regs import VRegTempAllocator
 from riscv.frontend.model import RVInstruction
 from riscv.extensions.rvv.backends.rvv1024_transition.operands import (
@@ -36,7 +39,8 @@ def _tight_arithmetic_lmul_token(
         return original_token
     same_width = (
         native_opcode in _ACTIVE_SAME_WIDTH_ARITHMETIC
-        and state.sew == 32 and state.lmul in (2, 8)
+        and ((state.sew == 32 and state.lmul in (2, 8))
+             or (state.sew == 8 and state.lmul == 0.5))
     )
     widening = native_opcode == "vfwmacc.vv" and state.sew == 16 and state.lmul == 1
     macvx = native_opcode == "vmacc.vx" and state.sew == 16 and state.lmul == 1
@@ -105,18 +109,21 @@ def _emit_execution_vsetvl(
     vl_reg: str,
     sew: int,
     lmul_token: str,
+    *,
+    active_commit: bool = False,
 ) -> None:
     """
     恢复目标机执行所需 vtype。
 
     目标 VLEN=1024，故相同 SEW/LMUL 的目标 VLMAX 至少是源机的四倍。把源 VL
-    作为 AVL 传给 ``vsetvli`` 后，实际 VL 与客户语义相同。强制 ``tu,mu`` 是
-    过渡区的保守策略：未执行的 lane 保留 Pack 进来的旧目标值，随后准确写回；
-    即使源 vtype 标为 ta/ma，这也是 RVV 允许的具体结果，且不会把无定义 lane
-    随机扩散到紧凑状态。
+    作为 AVL 传给 ``vsetvli`` 后，实际 VL 与客户语义相同。完整组 Pack/Unpack
+    保持 ``tu,mu``，让未执行的 lane 保留旧目标值。无掩码活动提交只写回 VL
+    范围，临时 tail 不进入源状态，因此可以使用 ``ta,ma``；源 vtype 不变。
     """
+    # Unmasked active stores never expose scratch tail to source state.
+    policy = "ta, ma" if active_commit else "tu, mu"
     lines.append(
-        f"    vsetvli zero, {vl_reg}, e{sew}, {lmul_token}, tu, mu"
+        f"    vsetvli zero, {vl_reg}, e{sew}, {lmul_token}, {policy}"
         "  # 以源 VL 在 RVV1024 临时组执行"
     )
 
@@ -150,7 +157,7 @@ def _emit_vector_write(
     immediate: int | None = None,
     mask_source: str | None = None,
     reads_old_vd: bool = True,
-) -> List[str]:
+) -> List[str] | EntryVSetResult:
     """
     发射所有“写一个普通向量组”的一期指令。
 
@@ -168,29 +175,30 @@ def _emit_vector_write(
         temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
         vl_reg = temps.alloc_gpr()
         address_reg = temps.alloc_gpr()
-        transfer_avl_reg = (
-            vl_reg if native_opcode == "vadd.vi" and mask_source is not None
-            and sew == 16 and lmul == 1 else temps.alloc_gpr()
-        )
     except (ValueError, TypeError) as exc:
         return _error(insn, str(exc))
 
     active_commit = (
         mask_source is None
         and (
-            (native_opcode in _ACTIVE_SAME_WIDTH_ARITHMETIC and sew == 32 and lmul == 2)
+            (native_opcode in _ACTIVE_SAME_WIDTH_ARITHMETIC
+             and (sew, lmul) in {(32, 2), (8, 0.5)})
             or (native_opcode in {"vand.vi", "vsrl.vx"} and sew == 8 and lmul == 0.5)
         )
+    )
+    entry_vset = (
+        EntryVSet(vl_reg, address_reg, sew, lmul_token, active_commit=True)
+        if active_commit and native_opcode in {"vand.vi", "vsrl.vx"}
+        and sew == 8 and lmul == 0.5 else None
     )
     lines: List[str] = [
         f"# {insn.opcode} {insn.op_str} (RVV256 -> RVV1024 过渡)",
         "# 同宽热点读取全部活动输入后执行，并立即提交活动元素。" if active_commit
         else "# 先 Pack 旧 vd 与全部向量源；写回前不再读取紧凑状态。",
     ]
-    _emit_load_source_vl(lines,  vl_reg, address_reg)
     if native_opcode == "vadd.vi" and mask_source is not None and sew == 16 and lmul == 1:
         # Load old vd for inactive lanes; alias inputs reuse that same snapshot.
-        _emit_execution_vsetvl(lines, vl_reg, sew, lmul_token)
+        entry_vset = EntryVSet(vl_reg, address_reg, sew, lmul_token, active_commit=False)
         state_view.emit_source_vreg_address(lines, address_reg, mask_source)
         record_vreg_group("v0", 1)
         lines.append(f"    vlm.v v0, ({address_reg})  # Load only ceil(VL / 8) mask bytes")
@@ -207,11 +215,19 @@ def _emit_vector_write(
         lines.append(f"    {native_opcode} {temp_vd}, {', '.join(inputs)}, {immediate}, v0.t")
         state_view.emit_source_vreg_address(lines, address_reg, vd)
         lines.append(f"    vse{sew}.v {temp_vd}, ({address_reg})")
-        return lines
+        return EntryVSetResult(entry_vset, tuple(lines))
 
+    if entry_vset is None:
+        _emit_load_source_vl(lines, vl_reg, address_reg)
 
+    if not active_commit:
+        try:
+            transfer_avl_reg = temps.alloc_gpr()
+        except TempRegisterAllocationError as exc:
+            return _error(insn, str(exc))
     if active_commit:
-        _emit_execution_vsetvl(lines, vl_reg, sew, lmul_token)
+        if entry_vset is None:
+            _emit_execution_vsetvl(lines, vl_reg, sew, lmul_token, active_commit=True)
         if reads_old_vd:
             state_view.emit_source_vreg_address(lines, address_reg, vd)
             lines.append(f"    vle{sew}.v {temp_vd}, ({address_reg})")
@@ -258,6 +274,8 @@ def _emit_vector_write(
             transfer_avl_reg,
         )
     lines.append("    # 完成后 vd 已按 RVV256 紧凑物理布局立即写回")
+    if entry_vset is not None:
+        return EntryVSetResult(entry_vset, tuple(lines))
     return lines
 
 
@@ -277,7 +295,7 @@ def _emit_packed_vector_write(
     mask_source: str | None = None,
     reads_old_vd: bool = True,
     native_lines_builder: Callable[[dict[str, str]], Sequence[str]] | None = None,
-) -> List[str]:
+) -> List[str] | EntryVSetResult:
     """发射可显式指定 RVV 原生操作数顺序的 Pack/执行/Unpack 闭环。
 
     一期的 ``_emit_vector_write`` 覆盖了 ``vd, vs2, vs1`` 与
@@ -325,8 +343,15 @@ def _emit_packed_vector_write(
         temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
         vl_reg = temps.alloc_gpr()
         address_reg = temps.alloc_gpr()
-        transfer_avl_reg = (vl_reg if native_opcode == "vmacc.vx"
-                            and mask_source is None and state.sew == 16 and state.lmul == 1
+        active_short = (
+            native_opcode in _ACTIVE_SAME_WIDTH_ARITHMETIC
+            and state.sew == 8 and state.lmul == 0.5 and mask_source is None
+            and native_lines_builder is None and execution_sew == state.sew
+            and result_lmul == state.lmul
+            and all(source_lmul == state.lmul for _, source_lmul in vector_sources)
+        )
+        transfer_avl_reg = (vl_reg if active_short or (native_opcode == "vmacc.vx"
+                            and mask_source is None and state.sew == 16 and state.lmul == 1)
                             else temps.alloc_gpr())
     except (ValueError, TypeError) as exc:
         return _error(insn, str(exc))
@@ -344,7 +369,8 @@ def _emit_packed_vector_write(
     active_commit = (
         mask_source is None
         and (
-            (native_opcode in _ACTIVE_SAME_WIDTH_ARITHMETIC and state.sew == 32 and state.lmul == 2)
+            (native_opcode in _ACTIVE_SAME_WIDTH_ARITHMETIC
+             and ((state.sew == 32 and state.lmul == 2) or active_short))
             or (native_opcode == "vmacc.vx" and state.sew == 16 and state.lmul == 1)
         )
         and native_lines_builder is None
@@ -358,14 +384,22 @@ def _emit_packed_vector_write(
         and state.sew == 16 and state.lmul == 1
     )
     destination_address = vl_reg if keep_vd_address else address_reg
+    entry_vset = (
+        EntryVSet(vl_reg, address_reg, execution_sew, execution_lmul_token, active_commit=True)
+        if keep_vd_address else None
+    )
     lines: List[str] = [
         f"# {insn.opcode} {insn.op_str} (RVV256 -> RVV1024 过渡)",
         "# 同宽热点读取全部活动输入后执行，并立即提交活动元素。" if active_commit
         else "# 先 Pack 旧 vd 与全部向量输入；写回前不再读取紧凑状态。",
     ]
-    _emit_load_source_vl(lines,  vl_reg, address_reg)
+    if entry_vset is None:
+        _emit_load_source_vl(lines, vl_reg, address_reg)
     if active_commit:
-        _emit_execution_vsetvl(lines, vl_reg, execution_sew, execution_lmul_token)
+        if entry_vset is None:
+            _emit_execution_vsetvl(
+                lines, vl_reg, execution_sew, execution_lmul_token, active_commit=True,
+            )
         if reads_old_vd:
             state_view.emit_source_vreg_address(lines, destination_address, vd)
             lines.append(f"    vle{execution_sew}.v {temp_vd}, ({destination_address})")
@@ -425,6 +459,8 @@ def _emit_packed_vector_write(
             transfer_avl_reg,
         )
     lines.append("    # 完成后目的组已按 RVV256 紧凑物理布局立即写回")
+    if entry_vset is not None:
+        return EntryVSetResult(entry_vset, tuple(lines))
     return lines
 
 

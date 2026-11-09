@@ -23,7 +23,10 @@ def _assert_only_expected_traps(output, profile):
     remainder, guards = re.subn(checked_query, "", output)
     assert guards == output.count("    call    query_original_translated_map@plt")
     assert guards > 0
-    reject = r"    # Unsupported no-link indirect target remap\n    ebreak"
+    reject = (
+        r"(?m)^(?:\.Lchimera_no_link_[0-9a-f]+:|    # Unsupported no-link indirect target remap)"
+        r"\n    ebreak$"
+    )
     remainder, rejections = re.subn(reject, "", remainder)
     assert rejections == len(re.findall(r"^\.Lchimera_indirect_reject_[0-9a-f]+:", output, re.M))
     assert "ebreak" not in remainder

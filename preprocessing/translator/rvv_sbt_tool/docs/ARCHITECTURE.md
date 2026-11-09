@@ -12,7 +12,8 @@ AsmParser
       → VectorConfigAnalyzer(program, structure) → RVV ProgramAnalysis
       → 结构校验与后端纯 preflight
       → PreparedTranslation
-  → ProgramEmitter.emit(prepared, EmissionOptions)
+  → TranslationPipeline.emit_function() / emit_program()
+      → ProgramEmitter.emit_function() / iter_chunks()
       → ControlFlowEmitter
       → VTypeDispatchEmitter（路由与候选分发）
       → backend.plan() / backend.lower()
@@ -38,9 +39,16 @@ planner 在构造 `TranslationPipeline` 时固定，`prepare()` 不接受临时�
 | `extensions/rvv/translation/` | prepare、规格装配、指令分发、结果保护 | 使用后端接口；contracts 不导入 pipeline |
 | `extensions/rvv/runtime/` | 状态布局、方向几何、TLS 与输出契约 | 不处理指令族 |
 | `extensions/rvv/backends/` | scalar、rvv256、rvv1024_transition | 后端互不依赖；validation/operands 不导入 handlers |
+| `extensions/spacemit_ime/` | A100 IME 展开入口（`translation.py`、`backend.py`、`rearrange.py`、`block.py`） | 复用 `TranslationPipeline.prepare` 与同一 `HandlerRegistry` 合同，但**不**使用 `simulated_cpu_state` 布局 |
 
 完整 pipeline 和 ProgramEmitter 是当前 RVV 场景的组合者。扩展点首先体现在
 共用程序处理能力可以独立使用，尚未建立多扩展自动注册和组合框架。
+
+`extensions/spacemit_ime/` 是仓库内第二个扩展命名空间：它把 IME 指令展开为
+原生 RVV1024，源和目标都用 A100 向量寄存器布局，用物理寄存器栈帧而非
+`simulated_cpu_state` 保存借用状态，也不生成 offset map。它不改变上面三条
+RVV 路径的方向几何、状态布局或验证结论；细节和已披露限制见
+[IME_RVV.md](IME_RVV.md)。
 
 dispatcher 的正式 handler 合同统一为
 `handler(HandlerContext, LoweringPlan) -> LoweringResult`。复杂指令模块中的
@@ -83,7 +91,7 @@ dispatcher 都显式实现该方法以暴露误配置，而不是静默退回通
 - `src/riscv/extensions/rvv/analysis/dataflow.py`：工作表前向数据流、vtype 候选合并和标量常量传播；结果保存在 RVV `FunctionAnalysis.instructions` 中，按源指令地址查询；
 - `src/riscv/frontend/call_graph.py`、`text_index.py`：函数边界与文本索引辅助；
 - `src/riscv/extensions/rvv/translation/pipeline.py`：程序级入口 `analyze_program()`，先调用共用 `analyze_structure()`，再执行 RVV 分析并返回组合结果；
-- `src/riscv/extensions/rvv/analysis/model.py`、`src/riscv/extensions/rvv/analysis/model.py`、`src/riscv/frontend/model.py`：只保存结构化分析结果，不生成后端汇编。
+- `src/riscv/extensions/rvv/analysis/model.py`、`src/riscv/frontend/model.py`：只保存结构化分析结果，不生成后端汇编。
 
 ### CFG 能力和保守边界
 

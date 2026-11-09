@@ -14,26 +14,10 @@ from riscv.frontend.model import (
     ProgramCFG,
 )
 from riscv.frontend.model import RVFunction, RVInstruction, RVProgram
-from riscv.frontend.text_index import TextProgramIndex
-
-
-CONDITIONAL_BRANCH_OPS = {
-    "beq",
-    "bne",
-    "blt",
-    "bge",
-    "bltu",
-    "bgeu",
-    "beqz",
-    "bnez",
-    "bltz",
-    "bgez",
-    "blez",
-    "bgtz",
-}
+from riscv.frontend.text_index import CONDITIONAL_BRANCH_OPS, TextProgramIndex
 
 UNCONDITIONAL_JUMP_OPS = {"j", "tail"}
-RETURN_OPS = {"ret", "jr", "jalr", "ecall", "ebreak"}
+RETURN_OPS = {"ret", "jr", "jalr", "c.jalr", "ecall", "ebreak"}
 KNOWN_TERMINAL_OPS = {"ret", "ecall", "ebreak"}
 CALL_OPS = {"call"}
 
@@ -88,9 +72,9 @@ class CFGBuilder:
         by_address = {instruction.address: instruction for instruction in instructions}
         ordered_addresses = [instruction.address for instruction in instructions]
         label_to_address = {
-            instruction.label: instruction.address
+            label: instruction.address
             for instruction in instructions
-            if instruction.label
+            for label in instruction.labels
         }
         label_to_address[function.name] = function.start_addr
 
@@ -124,7 +108,6 @@ class CFGBuilder:
                     instruction,
                     next_address=next_address,
                     target=target,
-                    target_known_globally=target_known_globally,
                 ))
 
         leaders = {ordered_addresses[0]}
@@ -251,7 +234,7 @@ class CFGBuilder:
             # 相当于 jalr x0，因此没有可确认的 fall-through。
             return [], True
 
-        if opcode == "jalr":
+        if opcode in {"jalr", "c.jalr"}:
             # ``jalr ra, ...`` 或单操作数 ``jalr rs1`` 是间接调用，
             # 调用者应保留 fall-through；``jalr x0, ...`` 是间接跳转，
             # 没有可确认的顺序后继。两者都保留 unknown_exit，因为目标
@@ -284,7 +267,7 @@ class CFGBuilder:
                 return [], False
             return [], True
 
-        if opcode == "jal":
+        if opcode in {"jal", "call"}:
             # ``jal target`` 和 ``jal ra,target`` 是调用，调用者继续执行
             # fall-through；只有 rd=x0 才是无条件跳转。
             rd = instruction.operands[0].strip().lower() if len(instruction.operands) > 1 else "ra"
@@ -294,9 +277,6 @@ class CFGBuilder:
                 if target is not None and target_known_globally:
                     return [], False
                 return [], True
-            return ([next_address] if next_address is not None else []), False
-
-        if opcode in CALL_OPS:
             return ([next_address] if next_address is not None else []), False
 
         if next_address is None:
@@ -309,7 +289,6 @@ class CFGBuilder:
         *,
         next_address: int | None,
         target: int | None,
-        target_known_globally: bool,
     ) -> list[ControlFlowEdge]:
         """把一条指令的控制流事实记录为可审计的文本边。"""
 
@@ -342,7 +321,7 @@ class CFGBuilder:
         if opcode == "jr":
             add(CFGEdgeKind.INDIRECT_JUMP, None, resolved=False)
             return edges
-        if opcode == "jalr":
+        if opcode in {"jalr", "c.jalr"}:
             is_call = TextProgramIndex.is_call(instruction)
             kind = CFGEdgeKind.INDIRECT_CALL if is_call else CFGEdgeKind.INDIRECT_JUMP
             # jalr 的目标由寄存器运行时决定。即使 objdump 同行出现数值
@@ -368,7 +347,7 @@ class CFGBuilder:
                 resolved=target is not None,
             )
             return edges
-        if opcode == "jal":
+        if opcode in {"jal", "call"}:
             is_call = TextProgramIndex.is_call(instruction)
             if is_call:
                 add(CFGEdgeKind.DIRECT_CALL, target, resolved=target is not None)
@@ -377,30 +356,7 @@ class CFGBuilder:
             else:
                 add(CFGEdgeKind.UNCONDITIONAL_JUMP, target, resolved=target is not None)
             return edges
-        if opcode == "call":
-            add(CFGEdgeKind.DIRECT_CALL, target, resolved=target is not None)
-            if next_address is not None:
-                add(CFGEdgeKind.FALLTHROUGH, next_address, resolved=True)
-            return edges
-
-        # 普通指令只在存在顺序后继时记录 fall-through；函数末尾没有目标
-        # 并不构造一个虚假的地址，也不会影响旧的 CFG block 逻辑。
-        if next_address is not None:
-            add(CFGEdgeKind.FALLTHROUGH, next_address, resolved=True)
-        return edges
-
-    @staticmethod
-    def _target_operand_index(instruction: RVInstruction) -> int | None:
-        opcode = instruction.opcode.lower()
-        if opcode in {"j", "call", "tail"}:
-            return 0 if instruction.operands else None
-        if opcode == "jal":
-            return len(instruction.operands) - 1 if instruction.operands else None
-        if opcode in {"beqz", "bnez", "bltz", "bgez", "blez", "bgtz"}:
-            return 1 if len(instruction.operands) > 1 else None
-        if opcode in {"beq", "bne", "blt", "bge", "bltu", "bgeu"}:
-            return 2 if len(instruction.operands) > 2 else None
-        return None
+        raise AssertionError(f"Not a control transfer: {opcode}")
 
     @staticmethod
     def _is_control_transfer(instruction: RVInstruction) -> bool:

@@ -5,7 +5,6 @@ from __future__ import annotations
 from riscv.extensions.rvv.instruction import is_vector_instruction, is_config_instruction
 from collections import deque
 from dataclasses import dataclass
-import re
 from typing import Iterable
 
 from riscv.extensions.rvv.analysis.model import (
@@ -26,17 +25,16 @@ from riscv.extensions.rvv.analysis.model import (
     UNKNOWN_UNREACHABLE_CANDIDATE,
     UNKNOWN_VTYPE_CANDIDATE,
     VTypeCandidate,
+    VTypeSpec,
 )
 from riscv.frontend.call_graph import bottom_up_sccs
-from riscv.frontend.text_index import TextProgramIndex
+from riscv.frontend.text_index import CONDITIONAL_BRANCH_OPS, TextProgramIndex
+from riscv.frontend.literals import parse_integer_literal
+from riscv.registers import normalize_gpr_name
 from riscv.frontend.model import ProgramStructure, FunctionStructure
 
 
 VSET_OPS = {"vsetivli", "vsetvli", "vsetvl"}
-CONDITIONAL_BRANCH_OPS = {
-    "beq", "bne", "blt", "bge", "bltu", "bgeu",
-    "beqz", "bnez", "bltz", "bgez", "blez", "bgtz",
-}
 SCALAR_STORE_OPS = {
     "sb", "sh", "sw", "sd", "fsw", "fsd",
     "c.sw", "c.sd", "c.fsw", "c.fsd", "c.swsp", "c.sdsp",
@@ -46,10 +44,6 @@ NO_SCALAR_DESTINATION_OPS = CONDITIONAL_BRANCH_OPS | SCALAR_STORE_OPS | {
     "j", "jr", "ret", "tail", "call", "ecall", "ebreak", "fence", "fence.i",
     "nop", "csrw", "csrs", "csrc", "csrwi", "csrsi", "csrci",
 }
-SCALAR_REGISTER_RE = re.compile(
-    r"^(?:x(?:[0-9]|[12][0-9]|3[01])|zero|ra|sp|gp|tp|fp|"
-    r"t[0-6]|s(?:[0-9]|1[01])|a[0-7])$"
-)
 CALL_CLOBBERED = {
     "ra", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
     "t0", "t1", "t2", "t3", "t4", "t5", "t6",
@@ -152,6 +146,11 @@ class VectorConfigAnalyzer:
     ) -> ProgramAnalysis:
         target = program
         functions = target.functions
+        if initial_vtype is not None and len(functions) != 1:
+            raise ValueError(
+                "initial_vtype is only supported for a single function or fragment; "
+                "program-wide entry assumptions are not supported"
+            )
         call_graph = structure.call_graph
         summaries = self._compute_function_summaries(target, call_graph, structure)
         analyses: dict[int, FunctionAnalysis] = {}
@@ -592,7 +591,7 @@ class VectorConfigAnalyzer:
 
             if not instruction.successors:
                 if opcode in {"j", "tail"} or (
-                    opcode == "jal"
+                    opcode in {"jal", "call"}
                     and len(instruction.operands) > 1
                     and str(instruction.operands[0]).strip().lower() in {"x0", "zero"}
                 ):
@@ -803,11 +802,10 @@ class VectorConfigAnalyzer:
         operation = instruction.opcode.lower()
         destination = self._defined_scalar_register(instruction)
 
-        if operation in {"call", "jalr"} or (
-            operation == "jal"
-            and len(instruction.operands) > 1
-            and str(instruction.operands[0]).lower() not in {"x0", "zero"}
-        ):
+        if operation == "call":
+            # GAS call rd,symbol materializes the target through t1, including rd=x0.
+            constants.pop("t1", None)
+        if TextProgramIndex.is_call(instruction):
             for register in CALL_CLOBBERED:
                 constants.pop(register, None)
 
@@ -817,7 +815,8 @@ class VectorConfigAnalyzer:
         # 先删除旧值；下面只有在确定新值时才重新写入。
         incoming_constants = dict(constants)
         constants.pop(destination, None)
-        operands = [str(operand).strip().lower() for operand in instruction.operands]
+        operands = [normalize_gpr_name(str(operand)) or str(operand).strip().lower()
+                    for operand in instruction.operands]
 
         value: int | None = None
         if operation == "li" and len(operands) >= 2:
@@ -846,34 +845,25 @@ class VectorConfigAnalyzer:
     def _defined_scalar_register(instruction: RVInstruction) -> str | None:
         operation = instruction.opcode.lower()
         operands = instruction.operands
+        if operation == "call" and operands:
+            destination = normalize_gpr_name(str(operands[0])) if len(operands) == 2 else "ra"
+            return destination if destination != "zero" else None
         if operation in NO_SCALAR_DESTINATION_OPS or not operands:
             return None
         if operation == "jal" and len(operands) == 1:
             return "ra"
-        if operation == "jalr" and len(operands) == 1:
+        if operation in {"jalr", "c.jalr"} and len(operands) == 1:
             return "ra"
-        destination = str(operands[0]).strip().lower()
-        if destination in {"zero", "x0"}:
-            return None
-        return destination if SCALAR_REGISTER_RE.fullmatch(destination) else None
-
-    @staticmethod
-    def _may_change_vtype(instruction: RVInstruction) -> bool:
-        """判断是否需要在调用后丢弃当前 vtype 静态事实。"""
-
-        operation = instruction.opcode.lower()
-        if operation in {"call", "jalr"}:
-            return True
-        if operation != "jal" or len(instruction.operands) <= 1:
-            return False
-        return str(instruction.operands[0]).strip().lower() not in {"x0", "zero"}
+        destination = normalize_gpr_name(str(operands[0]))
+        return destination if destination != "zero" else None
 
     def _decode_vset(
         self,
         instruction: RVInstruction,
         constants: dict[str, int],
     ) -> VTypeCandidate:
-        operands = [str(operand).strip().lower() for operand in instruction.operands]
+        operands = [normalize_gpr_name(str(operand)) or str(operand).strip().lower()
+                    for operand in instruction.operands]
         operation = instruction.opcode.lower()
         if len(operands) < 2:
             return VTypeCandidate(
@@ -922,6 +912,15 @@ class VectorConfigAnalyzer:
             constants,
             allow_immediate=operation == "vsetivli",
         )
+        if sew is not None and sew not in {8, 16, 32, 64}:
+            # Unsupported source encodings must not become known emitter cases.
+            # Keep their origin without inventing a supported replacement SEW.
+            return VTypeCandidate(
+                None, lmul, vta, vma,
+                avl=avl,
+                source_instruction=instruction.address,
+                unknown_reason=f"unsupported SEW={sew} for the ELEN=64 profile",
+            )
         missing = []
         if sew is None:
             missing.append("SEW")
@@ -956,10 +955,11 @@ class VectorConfigAnalyzer:
             immediate = cls._parse_integer(operand)
             if immediate is not None:
                 return AVLInfo(kind=AVLKind.CONSTANT, value=immediate)
-        if operand in constants:
+        key = normalize_gpr_name(operand) or operand
+        if key in constants:
             return AVLInfo(
                 kind=AVLKind.CONSTANT,
-                value=constants[operand],
+                value=constants[key],
                 register=operand,
             )
         return AVLInfo(kind=AVLKind.UNKNOWN, register=operand)
@@ -967,12 +967,9 @@ class VectorConfigAnalyzer:
     @staticmethod
     def _parse_integer(value: str) -> int | None:
         try:
-            return int(value, 0)
+            return parse_integer_literal(value)
         except ValueError:
-            try:
-                return int(value, 16)
-            except ValueError:
-                return None
+            return None
 
 
 __all__ = ["VectorConfigAnalyzer"]

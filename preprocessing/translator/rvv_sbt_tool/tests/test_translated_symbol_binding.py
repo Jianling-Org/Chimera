@@ -219,7 +219,25 @@ def test_offset_map_keeps_entries_and_excludes_internal_control_flow(
         int(match.group(1), 16)
         for match in re.finditer(r"(?m)^\s*([0-9a-f]+):\s+[0-9a-f]+\s+ebreak\b", disassembly)
     }
-    assert len(trap_addresses) == (2 if source_text == SOURCE else 1)
+    profile = 1 if translator is rvv_sbt_rvv else 2
+    query_guard = (
+        r"    call    query_original_translated_map@plt\n"
+        r"    bnez    a0, 1f\n"
+        r"    ld      a1, \d+\(sp\)\n"
+        rf"    li      a0, {profile}\n"
+        r"    ebreak\n1:"
+    )
+    remainder, query_guards = re.subn(query_guard, "", output)
+    assert query_guards == (2 if source_text == SOURCE else 1)
+    assert query_guards == output.count("    call    query_original_translated_map@plt")
+    # Registered no-link traps must stay outside the source-PC map.
+    remainder, indirect_guards = re.subn(
+        r"(?m)^\.Lchimera_no_link_[0-9a-f]+:\n    ebreak$", "", remainder,
+    )
+    assert indirect_guards == query_guards
+    assert indirect_guards == len(re.findall(r"^\.Lchimera_indirect_reject_[0-9a-f]+:", output, re.M))
+    assert not re.search(r"(?m)^\s*ebreak\b", remainder)
+    assert len(trap_addresses) == query_guards + indirect_guards
     assert trap_addresses.isdisjoint(mapping.values())
     veneer_labels = set(re.findall(r"auipc\s+t0, %pcrel_hi\(([^)]+)\)", output))
     assert len(veneer_labels) == (1 if source_text == SOURCE else 3)

@@ -44,7 +44,7 @@ class SimulatedStateLayout:
 
     def get_vreg_offset(self, reg_name: str) -> int:
         register = reg_name.lower().strip()
-        if not register.startswith("v") or not register[1:].isdigit():
+        if not register.startswith("v") or not register[1:].isascii() or not register[1:].isdigit():
             raise ValueError(f"未知向量寄存器: {reg_name}")
         number = int(register[1:])
         if not 0 <= number <= 31:

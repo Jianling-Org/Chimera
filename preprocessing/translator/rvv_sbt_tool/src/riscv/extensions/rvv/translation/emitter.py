@@ -2,8 +2,8 @@
 """
 代码发射器：将翻译后的指令组装成完整的汇编文件
 
-单函数/片段和程序都只从 ``PreparedTranslation`` 进入公开 ``emit_*``
-入口；具体函数正文由私有方法发射，不再暴露历史 ``generate_*`` facade。
+单函数/片段和程序都消费 ``PreparedTranslation`` 产生的发射上下文，
+分别通过 ``emit_function`` 和 ``iter_chunks`` 发射，正文由私有方法生成。
 """
 
 from typing import Callable, Iterator, List, Mapping
@@ -144,23 +144,26 @@ class ProgramEmitter:
 
         numeric_labels = {
             insn.address: self.control_flow.translated_local_label(
-                func_name, insn.label, insn.address
+                func_name, label, insn.address
             )
-            for insn in insn_list if insn.label and insn.label.isdigit()
+            for insn in insn_list for label in insn.labels if label.isdigit()
         }
         # 翻译指令
         for insn in insn_list:
-            if insn.label and insn.label != func_name:
-                lines.append(f"{numeric_labels.get(insn.address, insn.label)}:")
+            for label in insn.labels:
+                if label == func_name:
+                    continue
+                emitted_label = (
+                    self.control_flow.translated_local_label(func_name, label, insn.address)
+                    if label.isdigit() else label
+                )
+                lines.append(f"{emitted_label}:")
             if self.vtype_dispatch.handles(insn, dispatcher):
                 translated = self.vtype_dispatch.dispatch(
                     insn,
                     state,
                     allocator,
                     dispatcher,
-                    # 片段模式通常没有 CFG，但如果测试或上层已经把
-                    # InstructionAnalysis 挂在指令对象上，仍应沿用同一
-                    # vtype 分发合同，而不是重新读取任何文本注释。
                     instruction_analysis=(
                         function_analysis.at(insn.address)
                         if function_analysis is not None
@@ -197,8 +200,15 @@ class ProgramEmitter:
 
         # 函数返回 (如果没有显式的 ret, 且非 raw 模式)
         if not raw:
-            last_opcodes = [i.opcode for i in insn_list if i.opcode]
-            if 'ret' not in last_opcodes:
+            last = next((i for i in reversed(insn_list) if i.opcode), None)
+            terminates = last is not None and (
+                last.opcode in {"ret", "jr", "j", "tail", "c.j", "c.jr"}
+                or (last.opcode == "jalr" and len(last.operands) > 1
+                    and str(last.operands[0]).lower() in {"zero", "x0"})
+                or (last.opcode == "jal" and len(last.operands) > 1
+                    and str(last.operands[0]).lower() in {"zero", "x0"})
+            )
+            if not terminates:
                 lines.append("    ret")
                 lines.append("")
 
@@ -248,21 +258,6 @@ class ProgramEmitter:
             context=context,
             function_analysis=function_analysis,
         )
-
-    def emit(
-        self,
-        context: EmissionContext,
-        state_factory: Callable[[], StateTracker],
-        allocator_factory: Callable[[], SimulatedStateLayout],
-        dispatcher_factory: Callable[[], BackendDispatcherProtocol],
-        text_only: bool = False,
-        init_vtype: str | None = None,
-        lib_name: str = "main",
-    ) -> str:
-        return "\n".join(self.iter_chunks(
-            context, state_factory, allocator_factory, dispatcher_factory,
-            text_only=text_only, init_vtype=init_vtype, lib_name=lib_name,
-        ))
 
     def iter_chunks(
         self,
@@ -364,27 +359,21 @@ class ProgramEmitter:
         allocator: SimulatedStateLayout,
         dispatcher: BackendDispatcherProtocol,
         cross_function_veneers: Mapping[str, tuple[str, str]],
+        program_context: dict[str, Mapping[int, str]],
         text_only: bool = False,
         init_vtype: str | None = None,
         lib_name: str = "main",
-        program_context: dict[str, Mapping[int, str]] | None = None,
         tls_state: bool = True,
     ) -> str:
         """生成单个 objdump 函数对应的 `<func>_translated`。"""
-        # ``emit`` 已在进入函数循环前消费一次性准备结果。
+        # ``iter_chunks`` 已在进入函数循环前消费一次性准备结果。
         # 这里不能重复计算输入指纹；完整 dump 的函数数和指令数都可能
         # 很大，函数级重复校验会把线性发射退化为近似平方级开销。
-        if context.analysis is None:
-            raise ValueError("程序级函数发射需要先完成 CFG/vtype 分析")
         function_analysis = context.analysis.for_function(function.start_addr)
         if function_analysis is None:
             raise ValueError(
                 f"函数 {function.name}@0x{function.start_addr:x} 缺少 FunctionAnalysis"
             )
-        program_context = (
-            program_context
-            or self.control_flow.build_program_context([function])
-        )
         translated_name = program_context["function_addresses"][function.start_addr]
         label_map = self.control_flow.build_local_label_map(
             function, translated_name
@@ -428,13 +417,15 @@ class ProgramEmitter:
             # jump enters the veneer, including at a function's first instruction.
             if index == 0:
                 lines.append(f"{translated_name}:")
-            if insn.label and insn.label != function.name:
+            for source_label in insn.labels:
+                if source_label == function.name:
+                    continue
                 label = (
                     self.control_flow.translated_local_label(
-                        function.name, insn.label, insn.address
+                        function.name, source_label, insn.address
                     )
-                    if insn.label.isdigit()
-                    else label_map.get(insn.label, insn.label)
+                    if source_label.isdigit()
+                    else label_map.get(source_label, source_label)
                 )
                 lines.append(f"{label}:")
             if address_label:

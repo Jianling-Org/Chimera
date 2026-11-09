@@ -31,7 +31,7 @@ _ACTIVE_CAPTURE: ContextVar[ClobberCapture | None] = ContextVar(
 
 @contextmanager
 def capture_clobbers() -> Iterator[ClobberCapture]:
-    """建立可嵌套的单次采集作用域。"""
+    """建立隔离的采集作用域；嵌套退出后恢复外层，不合并内层记录。"""
 
     capture = ClobberCapture()
     token = _ACTIVE_CAPTURE.set(capture)
@@ -74,6 +74,10 @@ FPR_TEMP_POOL = (
     "ft0", "ft1", "ft2", "ft3", "ft4", "ft5",
     "ft6", "ft7", "ft8", "ft9", "ft10", "ft11",
 )
+
+
+class TempRegisterAllocationError(ValueError):
+    """The current instruction needs more temporaries than the available pool."""
 
 
 class TempRegisterAllocator:
@@ -127,12 +131,14 @@ class TempRegisterAllocator:
             inferred_gprs, inferred_fprs = collect_scalar_register_uses(insn)
 
         self._blocked_gprs = (
-            set(reserved_gprs) |
+            {register for reg in reserved_gprs
+             if (register := normalize_gpr_name(str(reg))) is not None} |
             explicit_gprs |
             inferred_gprs
         )
         self._blocked_fprs = (
-            set(reserved_fprs) |
+            {register for reg in reserved_fprs
+             if (register := normalize_fpr_name(str(reg))) is not None} |
             explicit_fprs |
             inferred_fprs
         )
@@ -145,7 +151,7 @@ class TempRegisterAllocator:
         分配一个不与当前语义冲突的 GPR temp。
         """
         if not self._free_gprs:
-            raise ValueError("可用的 GPR 临时寄存器不足，无法继续翻译当前指令")
+            raise TempRegisterAllocationError("可用的 GPR 临时寄存器不足，无法继续翻译当前指令")
         register = self._free_gprs.pop(0)
         record_gpr(register)
         return register
@@ -155,7 +161,7 @@ class TempRegisterAllocator:
         分配一个不与当前语义冲突的 FPR temp。
         """
         if not self._free_fprs:
-            raise ValueError("可用的 FPR 临时寄存器不足，无法继续翻译当前指令")
+            raise TempRegisterAllocationError("可用的 FPR 临时寄存器不足，无法继续翻译当前指令")
         register = self._free_fprs.pop(0)
         record_fpr(register)
         return register

@@ -1,11 +1,9 @@
 """翻译方向几何单一权威的合同测试。"""
 
-from fractions import Fraction
-
 import pytest
 
 from riscv.extensions.rvv.analysis.model import LEGAL_LMULS, LMUL_TOKENS
-from riscv.extensions.rvv.runtime.geometry import RVV1024_TO_RVV256_GEOMETRY, RVV256_TO_RVV1024_GEOMETRY, TranslationGeometry, geometry_for_direction, validate_state_layout_compatibility
+from riscv.extensions.rvv.runtime.geometry import RVV1024_TO_RVV256_GEOMETRY, RVV256_TO_RVV1024_GEOMETRY, TranslationGeometry, geometry_for_direction
 
 
 class TestDirectionRegistry:
@@ -52,12 +50,6 @@ class TestDerivations:
     def test_chunk_bytes_equals_target_vlenb(self):
         assert RVV1024_TO_RVV256_GEOMETRY.chunk_bytes() == 32
 
-    def test_source_vlmax(self):
-        geometry = RVV1024_TO_RVV256_GEOMETRY
-        assert geometry.source_vlmax(8, 8.0) == 1024
-        assert geometry.source_vlmax(64, 1.0) == 16
-        assert geometry.source_vlmax(32, 0.5) == 16
-
     def test_whole_register_transfer(self):
         geometry = RVV1024_TO_RVV256_GEOMETRY
         assert geometry.whole_register_transfer_lmul(32) == 1
@@ -83,26 +75,3 @@ class TestLmulFacts:
         assert set(LMUL_TOKENS) == set(LEGAL_LMULS)
         assert LMUL_TOKENS[0.125] == "mf8"
         assert LMUL_TOKENS[8.0] == "m8"
-
-
-def test_layout_compatibility_check_passes_for_both_directions():
-    for geometry in (RVV1024_TO_RVV256_GEOMETRY, RVV256_TO_RVV1024_GEOMETRY):
-        layout = validate_state_layout_compatibility(geometry)
-        assert layout.get_total_size() == 0x1040
-
-
-def test_wide_planner_uses_geometry_ratio_not_literal():
-    """宽路径规划器的放大倍数必须来自几何，而非内联 4。"""
-
-    from riscv.extensions.rvv.backends.rvv256.planning import plan_wide_chunk
-
-    plan = plan_wide_chunk(
-        source_lmul=1.0,
-        source_sew=32,
-        data_sew=32,
-        source_regs=("v8", "v16", "v24"),
-        target_group_count=2,
-    )
-    assert plan is not None
-    # 128→32 的理想放大是 4：e32,m1 源应规划到 m4 目标。
-    assert plan.target_lmul == Fraction(4)

@@ -62,9 +62,16 @@ class VectorBlockEmitter:
     def _line_writes_t6(code_part: str) -> bool:
         """识别将 ``t6/x31`` 作为客体语义输出的行。"""
 
-        return re.match(
-            r"^\s*[A-Za-z.0-9]+\s+(?:t6|x31)\s*,", code_part
-        ) is not None
+        match = re.match(r"^\s*([A-Za-z.0-9]+)\s+(?:t6|x31)\s*,", code_part)
+        if match is None:
+            return False
+        # Stores and branches read their first operand; it is still guest t6.
+        return match[1] not in {
+            "sb", "sh", "sw", "sd", "c.sw", "c.sd", "c.swsp", "c.sdsp",
+            "beq", "bne", "blt", "bge", "bltu", "bgeu", "bgt", "ble",
+            "bgtu", "bleu", "beqz", "bnez", "bltz", "bgez", "bgtz", "blez",
+            "c.beqz", "c.bnez", "csrw", "csrs", "csrc",
+        }
 
     def _replace_semantic_t6_uses(
         self, translated: list[str], alias: str
@@ -213,7 +220,7 @@ class VectorBlockEmitter:
             clobbered_gprs.append("t6")
         # 同一物理寄存器同时是客体输入和输出时，块头仍需
         # 保存其原值，块尾则必须保留新结果。
-        for register in semantic_gpr_inputs & semantic_gpr_outputs:
+        for register in sorted(semantic_gpr_inputs & semantic_gpr_outputs):
             if register == "sp":
                 continue
             if register not in clobbered_gprs:
@@ -254,12 +261,25 @@ class VectorBlockEmitter:
             f"    addi    sp, sp, -{spill_frame_size}",
         ]
 
+        base_prefix, base_suffix = (
+            self.state_access.emit_base_load_phases(tls_state=tls_state)
+            if needs_state_base else ([], [])
+        )
+        overlap_tls_load = bool(base_prefix)
+        if overlap_tls_load:
+            if "t6" in clobbered_gprs:
+                t6_offset = clobbered_gprs.index("t6") * 8
+                lines.append(f"    sd      t6, {t6_offset}(sp)")
+            lines.append("    # 块内重新加载 simulated_cpu_state 基地址到 t6")
+            lines.extend(base_prefix)
+
         stack_offset = 0
         gpr_spill_offsets: dict[str, int] = {}
         fpr_spill_offsets: dict[str, int] = {}
         for register in clobbered_gprs:
             gpr_spill_offsets[register] = stack_offset
-            lines.append(f"    sd      {register}, {stack_offset}(sp)")
+            if not overlap_tls_load or register != "t6":
+                lines.append(f"    sd      {register}, {stack_offset}(sp)")
             stack_offset += 8
         for register in clobbered_fprs:
             fpr_spill_offsets[register] = stack_offset
@@ -267,8 +287,9 @@ class VectorBlockEmitter:
             stack_offset += 8
 
         if needs_state_base:
-            lines.append("    # 块内重新加载 simulated_cpu_state 基地址到 t6")
-            lines.extend(self.state_access.emit_base_load(tls_state=tls_state))
+            if not overlap_tls_load:
+                lines.append("    # 块内重新加载 simulated_cpu_state 基地址到 t6")
+            lines.extend(base_suffix)
             if semantic_t6_alias and "t6" in gpr_spill_offsets:
                 lines.append("    # 恢复源指令作为输入使用的原始 t6")
                 lines.append(
@@ -279,12 +300,12 @@ class VectorBlockEmitter:
             if state_base_calls_helper:
                 gpr_inputs_to_restore = [
                     register
-                    for register in semantic_gpr_inputs
+                    for register in sorted(semantic_gpr_inputs)
                     if register != "t6" and register in gpr_spill_offsets
                 ]
                 fpr_inputs_to_restore = [
                     register
-                    for register in semantic_fpr_inputs
+                    for register in sorted(semantic_fpr_inputs)
                     if register in fpr_spill_offsets
                 ]
                 if gpr_inputs_to_restore or fpr_inputs_to_restore:

@@ -1,188 +1,193 @@
 # A100 IME to native RVV
 
-This fourth entry expands A100 IME instructions into standard RVV with
-VLEN=1024. Both source and target use the A100 vector-register layout.
-The specification is [SpacemiT IME profile v0.6](https://github.com/spacemit-com/docs-ai/blob/main/en/architecture/ime_extension.md),
-sections 2, 5.1, 5.2, 7 and 8. This is not the RVV256-to-RVV1024 transition backend.
+`ime_sbt_rvv.py` expands A100 IME instructions into standard RVV at VLEN=1024.
+Source and target share the physical vector-register layout. Ordinary scalar
+and RVV instructions retain their native assembly.
 
 ```sh
 python3 ime_sbt_rvv.py kernel.s -o kernel_rvv.s
 ```
 
-The Python entry is `ime_sbt_rvv.translate_assembly(source)`.
+The API is `ime_sbt_rvv.translate_assembly(source)`. HP/FP instructions require
+a source-format declaration:
 
-## Supported input
+```sh
+python3 ime_sbt_rvv.py kernel.s --float-format fp16 -o kernel_rvv.s
+```
 
-- Pre-expanded symbolic assembly, with one instruction per line; inline labels
-  and normal assembler directives/relocations are retained.
-- Base `smt.vmadot`, `smt.vmadotu`, `smt.vmadotus`, `smt.vmadotsu`, each with
-  explicit `vd, vs1, vs2, i4` or `vd, vs1, vs2, i8` operands: eight forms.
-- Sliding-window `smt.vmadot1`, `smt.vmadot2`, `smt.vmadot3`, each with the same
-  signedness suffixes (empty, `u`, `us`, `su`) and explicit `i8`: twelve forms.
-  Int4 sliding-window forms are not defined and are rejected.
-- Destination must be even and its two registers must not overlap any source.
-  Sliding-window vs1 must be even, and vs1/vs1+1 form the complete A source.
-  The sources may overlap each other, including vs2=vs1 or vs2=vs1+1.
-- Layout instructions: `smt.vpack.vv`, `smt.vupack.vv`, `smt.vnpack.vv`,
-  `smt.vnspack.vv`, `smt.vnpack4.vv`, `smt.vnspack4.vv`, all with explicit
-  `vd, vs1, vs2, imm2` and imm2 in 0-3. Pack/unpack require even vd and produce
-  vd/vd+1. Narrowing produces only vd, which may be any v0-v31. Source and
-  destination overlaps are allowed and use pre-instruction source snapshots.
-- Scalar and standard RVV instructions remain native. The assembler/linker
-  resolves symbolic branches and relocations after expansion.
-- Unknown `smt.*`, other IME families, legacy unprefixed spellings, raw
-  instruction encodings, macros/includes/assembler conditionals and objdump
-  input are rejected. Pre-expand macros before using this entry.
+Use `translate_assembly(source, float_format="fp16")` or `"bf16"` in Python.
+The declaration is fixed for one translation; it does not configure hardware
+or track runtime format changes. No format-control interface was identified:
+the toolchain encodes the `mcpm` alias as CSR `0x7c1`, and that read instruction
+traps in user mode, but this does not establish the A100 BF16 register or bit.
+Omitting the format for HP/FP is rejected. Integer, sparse and layout callers
+need no declaration.
 
-This source-assembly entry does not generate a Chimera Runtime offset map or
-reuse a migration lookup profile. Relocated objdump/ELF integration is outside
-this first implementation. It does not alter the existing three public entries.
+**BF16 remains a software candidate:** independent references and target-RVV
+checks do not establish native BF16 equivalence. Native comparison must use a
+known source format. See the [validation tools](../verify/ime_legality/README.md).
+The primary specification is [SpacemiT IME profile v0.6](https://github.com/spacemit-com/docs-ai/blob/main/en/architecture/ime_extension.md);
+measured compatibility behavior and corrections are recorded separately.
 
-## Execution and state contract
+## Input and supported forms
 
-Int8 expands an 8x16 by 16x8 product into a full 8x8 Int32 accumulator; Int4 uses
-8x32 by 32x8. Arithmetic is modulo 2^32. A and the column-wise B vectors occupy
-128 bytes each for the base forms; the accumulator occupies 256 bytes.
-Int4 element 2n is the low nibble of byte n and element 2n+1 is the high nibble.
-Each nibble is sign/zero-extended independently before accumulation.
-Signedness follows the mnemonic:
-signed/signed, unsigned/unsigned, unsigned/signed, signed/unsigned respectively.
+The registry contains 46 forms and 34 mnemonics. Input is pre-expanded symbolic
+assembly, one instruction per line. Labels, symbolic relocations and supported
+assembler directives are retained. Raw instruction encodings, objdump, macros,
+includes, assembler conditionals and legacy unprefixed IME names are rejected.
+This entry does not generate a Runtime offset map or consume arbitrary ELF.
 
-Sliding-window A reads start at byte offsets 16/32/48 for slide 1/2/3. Both A
-registers are snapshotted; the last rows cross into vs1+1. B and the accumulator
-retain the Int8 base geometry. The complete source group participates in
-operand validation and semantic input metadata.
+| Family | Forms | Canonical operands | Mode |
+|---|---:|---|---|
+| `smt.vmadot{,u,us,su}` | 8 | `vd, vs1, vs2, i4\|i8` | Int4 m1; Int8 m1/mf4 |
+| `smt.vmadot1/2/3{,u,us,su}` | 12 | `vd, vs1, vs2, i8` | m1/mf4 |
+| `smt.vpack.vv`, `smt.vupack.vv`, four narrow forms | 6 | `vd, vs1, vs2, imm2` | m1 |
+| `smt.vmadot{,u,us,su}.sp` | 8 | `vd, vs1, vs2, v0\|v1, imm2, i4\|i8` | m1 |
+| `smt.vmadot{,u,us,su}.hp` | 8 | `vd, vs1, vs2, v0\|v1, imm3, i4\|i8` | m1; explicit format |
+| `smt.vfwmadot{,1,2,3}` | 4 | `vd, vs1, vs2` | m1; explicit format |
 
-The block guards `vlenb==128`, legal `vtype`, `LMUL==1`, and `vstart==0` before
-touching vector registers. Failure restores borrowed GPRs and sp, then executes
-an illegal instruction. This is an unsupported-configuration rejection, not a
-claim about how the hardware IME behaves for those configurations.
+Integer and FP32 destinations use an even vd/vd+1 pair, disjoint from their
+complete source groups. Sliding A starts at an even register and includes
+vs1+1. HP has one destination, v0..v31, disjoint from both inputs and scale.
+SP has an even A pair and an even destination pair; the destination must also
+avoid its mask. Source operands may alias each other.
 
-The lowering follows the specification's full-tile pseudocode, independently of
-the incoming `vl`. It preserves incoming `vl/vtype` exactly. Tests with short or
-zero vl verify this chosen lowering contract; they do not establish native IME
-behavior for those cases. Native integer comparison covers full-length
-e8/e16/e32/e64, LMUL=1, all tail/mask policies, and zero vstart.
+Pack/unpack require even vd and produce two registers. Narrowing produces one
+register at any v0..v31. Their destination/source overlaps use snapshots as a
+software extension; tested native A100 conflicting layouts trap, so native
+comparisons exclude those tuples. The extension does not reproduce their trap.
 
-The 16-byte-aligned stack frame holds t0-t6, vl/vtype, whole-register copies of
-the borrowed vectors, all source registers, and reserved accumulator space.
-Int8 borrows v0-v6: its frame is 1488 bytes for base forms and 1616 bytes for
-sliding-window forms. Int4 retains v0-v2 and its 976-byte frame. A/B/C offsets
-are derived from the temporary count and number of A registers.
-Every input is snapshotted before any temporary is borrowed. Integer
-multiply-adds do not modify vcsr or fcsr. Temporary vectors are restored before
-final destination writeback, including when vd/vd+1 overlaps v0-v6. All
-non-output vector bits, including tails, all GPRs/FPRs, and sp survive the block.
+Execution requires vlenb=128, a legal vtype, zero vstart and a usable ABI-aligned
+stack. Unsupported runtime configurations restore borrowed GPRs/sp before an
+illegal instruction. Int8 mode is selected from the current vtype. Base opcodes
+share an opcode-level LMUL metadata union for i4/i8, but the i4 runtime guard
+remains m1-only. The v0.6 guaranteed profile is m1; Int8 mf4 follows measured
+A100 compatibility behavior.
 
-Int8 transposes the two byte matrices once into K-major working copies in their
-stack slots. Packed scalar words are broadcast and shifted into 32 e32 lanes,
-each representing four output rows by eight columns. Each K constructs B once
-and reuses it for the two output groups. Byte extraction shifts left by
-24 minus the byte offset, then right by 24 with sign/zero extension.
-When vd/vd+1 are disjoint from v0-v6 (legal even vd >= 8), MACs update those
-architectural registers directly, avoiding the old-C snapshot, C working
-load/store, and destination reload. Conflicting destinations retain v4/v5
-accumulators and the original writeback order. Frame sizes remain unchanged.
-The choice depends only on this instruction, and every block restores its
-complete borrowed state before the next source instruction. A complete IME performs 32
-VL=32 MACs instead of 128 VL=8 MACs, with no vector load, gather or configuration
-change inside the K loop. The slide offset only changes the initial A window.
-All sixteen Int8 forms share this computation; Int4 retains its previous algorithm.
+## Instruction-boundary state
 
-The frame is per invocation; there is no TLS simulated vector state. Normal
-OS interrupt save/restore is compatible with execution, but migration,
-unwinding, or source-instruction recovery from the middle of an expansion is
-not implemented. Stack space must be available. Source boundary state is the
-supported observation point.
+Every source instruction independently owns its guards, snapshots, computation,
+writeback and restoration. There is no cross-instruction fusion, transformed
+operand reuse or delayed commit. Functions and matrix shapes do not select an
+operator replacement. Only the declared output registers and HP/FP exception
+flags may change.
 
-## Layout instruction profile and index normalization
+Whole-register snapshots precede temporary use. Temporary vectors are restored
+before destination commit, including outputs in the borrowed-register range.
+All non-output vector bytes, GPRs/FPRs and sp survive; vl/vtype/vstart/vcsr are
+preserved. Integer/layout operations preserve fcsr. HP/FP preserve frm and OR
+their newly raised exceptions into the old fflags.
 
-The six mnemonics are implemented for LMUL=1, VLEN=1024, and zero vstart.
-Other LMUL configurations are rejected as outside this implementation profile,
-not declared illegal by the ISA. Their source/destination grouping is not
-inferred from the matrix instructions. Like the integer path, layout operations
-process the complete documented register payload independently of incoming vl.
+| Calculation | Private frame bytes |
+|---|---:|
+| Int8 m1, direct destination | 1104 base / 1232 sliding |
+| Int8 m1, temporary accumulator | 1360 base / 1488 sliding |
+| Int8 mf4 | 976 base / 1104 sliding |
+| Int4 | 976 |
+| Pack / unpack / narrow | 592 / 976 / 848 |
+| Sparse | 1744 |
+| HP | 1376 |
+| Floating dot | 2720 base / 2848 sliding |
 
-| Instructions | Incoming SEW | Source width | Output width | Result bytes |
-|---|---|---|---|---|
-| vpack / vupack | 8, 16, 32, 64 | unchanged bits | unchanged bits | 256 |
-| vnpack / vnspack | 8, 16, 32 | 2 x SEW | SEW | 128 |
-| vnpack4 / vnspack4 | 8 | 8 | 4 | 128 |
+Int8's 16-byte mode-dispatch header restores t0/t1 and sp before entering either
+body, so frame depths do not add. The m1 calculation body is unchanged; its
+normal path has eleven additional dispatch instructions. Large frames use
+aligned split sp adjustments and computed addresses. New-family performance
+and mf4 dispatch overhead have not been remeasured.
 
-For pack/unpack, imm2 0 uses SEW-bit chunks, while 1/2/3 use 128/256/512-bit
-chunks. The two source streams are interleaved into a contiguous pair for pack.
-Unpack extracts even chunks of concatenated vs1/vs2 into vd and odd chunks into
-vd+1. It is the inverse of pack, including when either destination overlaps a source.
+There is no persistent simulated vector state. Ordinary OS interrupt save and
+restore can resume target execution, but source-instruction recovery, unwind or
+Runtime migration from the middle of an expansion is not implemented. The
+supported observation point is the completed source instruction.
 
-For narrowing, imm2 0/1/2/3 selects 32/64/128/256 input bits per source chunk.
-Each narrowed A chunk is followed by its narrowed B chunk. A chunk must contain
-at least one complete source element; e32 vnpack/vnspack with imm2=0 is rejected.
-The half-width interpretation follows the `SEW = 2 * SEW` step in section 7.5:
-incoming vtype.SEW is the output width. 128-bit sources (incoming e64) are not
-implemented. The nibble path currently implements only 8-to-4 narrowing at e8.
+## Arithmetic and layouts
 
-Saturating forms implement the signed SCLIP formula in section 7.2.2. They use
-signed min/max followed by truncation, preserve vxrm/vxsat, and do not introduce
-vnclip's rounding or sticky-saturation side effects. Unsigned interpretation
-and other width/grouping profiles are not silently inferred.
+Integer suffixes select signed/signed, unsigned/unsigned, unsigned/signed and
+signed/unsigned A/B, respectively. Accumulation is modulo 2^32; Int4 element 2n
+is the low nibble of byte n. The fixed tile is computed independently of vl.
+Incoming SEW is not the fixed i4/i8 operand width.
 
-The document's pseudocode has dimensional inconsistencies: pack uses a bit
-offset as an element index, unpack omits divisions by SEW in destination indices,
-and nibble packing resets `out` within each chunk and gives a pair count that
-would overread an 8-bit source. This implementation normalizes all addresses
-to byte/element units according to the textual descriptions and register sizes:
-an input chunk of P bits narrows to P/2 output bits; adjacent nibble elements
-become low/high halves of one byte; output advances across all chunks.
-These are explicit implementation interpretations, not hardware-confirmed
-corrections to the specification. QEMU tests validate this contract, while native
-A100 comparison remains necessary to confirm the hardware uses the same rules.
-In the expanded native state suite, `smt.vpack.vv v0,v0,v1,0` raises SIGILL on
-the tested A100. Layout overlap support is therefore still a software contract,
-not a hardware-validated configuration; the Int8 optimization leaves it unchanged.
+| Path | Geometry and physical payload |
+|---|---|
+| Int8 m1 | M=N=8, K=16; A/B 128 B each, C 256 B |
+| Int4 m1 | M=N=8, K=32; A/B 128 B each, C 256 B |
+| Int8 mf4 | M=N=4, K=8; A/B low 32 B, C each destination's low 32 B |
 
-Pack uses aligned scalar copies of the input snapshots, so it borrows no vector
-registers and does not snapshot the old destination. It writes all 256 result
-bytes before destination writeback, including for overlapping operands; its
-frame is 592 bytes. Unpack retains the 976-byte frame, and single-register
-narrowing retains 848 bytes. All input snapshots precede temporary use, and unsupported
-width guards occur before any vector calculation. Successful blocks preserve
-vl/vtype and all non-output physical state, including vcsr and fcsr.
+m1 sliding A starts at byte offsets 16/32/48. mf4 A concatenates the low 32 B of
+A and A+1 and starts at offsets 8/16/24; each destination's high 96 B is retained.
+The mf4 body compacts only its private A snapshot and computes four VL=4 rows.
 
-Pack saves only t0/t1. Its single vtype read is retained in t1 for local dispatch.
-Scalar copies and whole-register transfers do not change
-vl/vtype, so pack neither saves nor rewrites these CSRs; the vstart==0 guard
-ensures whole-register transfers also preserve vstart. Other GPRs are untouched.
-Nonzero pack immediates select a fixed chunk width, with one payload after a
-supported-SEW check; imm=0 retains its SEW dispatch. Every source instruction
-still owns its guards, snapshots, writeback and GPR/sp restoration. No state
-or transformed operand is reused across source-instruction boundaries.
+The current m1 Int8 implementation transposes A/B into K-major work slots and
+uses VL=32 MACs with two-shift byte extraction. Non-conflicting outputs can
+accumulate directly. For direct base outputs, A=v2/v3 and B outside v0..v3 avoid
+redundant source copies; all other cases retain snapshots. These choices use
+only the current instruction's operands and retain complete state protection.
+Pack uses aligned scalar copies and borrows only t0/t1, without changing vl/vtype.
 
-## Architecture
+### Layout transforms
 
-`spacemit_ime/translation.py` retains source text and uses the existing
-`TranslationPipeline.prepare`, strict preflight and fresh `EmissionSession`.
-`backend.py` supplies `InstructionSpec -> LoweringPlan -> LoweringResult` through
-the existing registry. Its native context has no simulated-state layout.
-Integer mode metadata records signedness and slide; the validated type operand
-selects Int4 or Int8. `rearrange.py` owns layout-specific validation and lowering.
-`block.py` owns the physical-register frame and guards. RVV configuration is
-preserved at runtime rather than inferred from potentially incomplete CFG facts.
+| Instructions | Incoming SEW | Transform | Result bytes |
+|---|---|---|---:|
+| pack/upack | 8/16/32/64 | Interleave/de-interleave unchanged elements | 256 |
+| vnpack/vnspack | 8/16/32 | Source 2xSEW to SEW | 128 |
+| vnpack4/vnspack4 | 8/16/32/64 | Fixed 8-to-4 | 128 |
 
-See `verify/ime_rvv/README.md` for execution and full-state checks. Host pytest
-and standard QEMU cannot replace native A100 IME comparison.
+Pack/upack imm0 selects a SEW-bit chunk; imm1/2/3 select 128/256/512 bits.
+Unpack extracts even/odd chunks from the logical concatenation of both sources.
+Narrow imm0/1/2/3 selects 64/128/256/512 **input** bits per source chunk; the
+narrowed A chunk precedes B's, each half as large. e32/imm0 is supported.
+Ordinary narrow e64 traps natively and remains rejected. Saturating forms use
+signed clamp then truncation, preserving vxrm/vxsat. e8/imm3's 32-lane ordinary
+narrow configuration uses register AVL rather than the 5-bit vsetivli immediate.
 
-## A100 operator validation
+### Sparse
 
-The repository contains one current optimized IME lowering. Optimization stages
-are not selectable backends or alternative translation strategies.
-The real llama.cpp `gemm_kernel_i8i3k_m4` contains 16 Int8 vmadot and 19 vpack
-sites, all handled by this entry. See
-[`CURRENT_RESULTS.md`](../verify/ime_q3_gemm/CURRENT_RESULTS.md) for the A100
-four-shape, eight-thread, 50-sample validation and timings. Preparation and
-reproduction instructions are in
-[`verify/ime_q3_gemm/README.md`](../verify/ime_q3_gemm/README.md).
+SP Int8 uses dense A=8x32 (256 B), compressed B=8x16 (128 B) and 64 Int32 outputs.
+Int4 uses dense A=8x64 nibbles and compressed B=8x32 nibbles with the same bytes.
+Each 2:4 nibble chooses two A positions in ascending order for two compressed B
+values; other masks contribute zero. Int8 mask segments are 32 B, imm0..3;
+Int4 segments are 64 B, imm0..1. Reserved Int4 segments 2/3 are rejected.
 
-Hardware state tests pass 58,080 integer native/translated executions and
-109,980 translated-oracle executions. QEMU checks 130,050 executions including
-rejected configurations. These counts apply to the current verification suite;
-native layout overlap and short-vl boundaries remain as documented above.
+### HP and floating dot
+
+HP combines integer dot, scale and old C before one 16-bit RNE. imm0..7 selects
+eight scale values, one per output column. Source scale/C subnormals become
+signed zero; output subnormals are retained. F64 RTZ, odd jamming, ROD FP32 and
+integer destination rounding preserve tiny-addend direction without double
+rounding; ft0..ft2 are saved and restored.
+
+Floating dot normalizes its eight products and FP32 C, aligns each magnitude
+to the per-output maximum exponent with leading bit 46, truncates toward zero,
+sums and rounds once to FP32. Alignment loss does not raise NX. This measured
+behavior cannot be replaced with sequential FP32 FMA. The target uses exact
+F64 products and power-of-two scaling through RTZ Int64 conversion, then an
+exact integer sum and final FP32 RNE.
+
+FP16/BF16 inputs and FP32 C subnormals become signed zero. NaNs are canonical;
+sNaN, zero-times-Inf and opposing Inf raise NV even with qNaN present. A zero result is
+negative only if every term is negative zero; finite cancellation gives +0.
+HP/FP use fixed RNE independent of incoming frm, preserving its field. Target
+FP16 widening requires standard Zvfh; BF16 uses integer placement
+and FP32-to-F64 conversion. Native BF16 arithmetic remains unconfirmed.
+
+## Architecture and validation
+
+`translation.py` retains source text and uses strict preflight,
+`TranslationPipeline.prepare` and fresh `EmissionSession`. `backend.py` supplies
+the profile, native context and registry aggregation. Family lowerers follow
+`InstructionSpec -> LoweringPlan -> LoweringResult`; `block.py` owns physical
+frames and guards, with no Runtime migration-state ABI.
+
+| Module | Responsibility |
+|---|---|
+| `integer.py` | Int4/Int8 m1 and Int8 mf4 lowering; Int4 products shared with HP |
+| `rearrange.py`, `sparse.py` | Layout and structured-sparse families |
+| `scaled.py`, `floating_dot.py` | HP reconstruction and aligned floating dot |
+| `float_support.py` | Source-format decoding and integer destination rounding |
+
+- [Validation tools](../verify/ime_legality/README.md): native legality and differential checks.
+- [QEMU/full-state runner](../verify/ime_rvv/README.md): independent C references and boundary checks.
+
+Historical board-level raw results are archived separately and are not part of
+the source distribution. A checkout alone does not establish completed
+target-hardware validation; reruns must record their own source, tools and modes.

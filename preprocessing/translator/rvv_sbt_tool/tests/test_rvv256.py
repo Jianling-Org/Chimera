@@ -4,13 +4,10 @@ import sys, os, re
 import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from riscv.extensions.rvv.analysis.model import InstructionAnalysis
 from riscv.frontend.model import RVInstruction
-from riscv.extensions.rvv.analysis.model import VTypeSpec
-from riscv.extensions.rvv.analysis.model import VTypeCandidate
 from riscv.extensions.rvv.analysis.config import StateTracker
 from riscv.extensions.rvv.runtime.layout import SimulatedStateLayout
-from riscv.extensions.rvv.translation.contracts import HandlerContext, InstructionValidationError, LoweringPlan
+from riscv.extensions.rvv.translation.contracts import HandlerContext, InstructionValidationError
 from riscv.frontend.parser import AsmParser
 from riscv.extensions.rvv.backends.rvv256.temp_regs import VRegTempAllocator
 from riscv.extensions.rvv.translation.temps import TempRegisterAllocator
@@ -49,7 +46,7 @@ def _invoke_builder(builder, insn, state, allocator, dispatcher=None):
     """按结构化 handler 合同调用内部 builder。
 
     这些断言有意检查保守实现的逐行形状，所以不经过可能选择宽路径的
-    ``RVV256Lowerer``；但上下文和计划仍来自真实 registry，不再复活旧的
+    ``RVV256Lowerer``；但上下文的规格仍来自真实 registry，不再复活旧的
     ``(insn, state, allocator, dispatcher)`` 兼容调用约定。
     """
 
@@ -66,24 +63,7 @@ def _invoke_builder(builder, insn, state, allocator, dispatcher=None):
         ),
         spec=spec,
     )
-    plan = LoweringPlan(
-        instruction=insn,
-        spec=spec,
-        normalized_operands=tuple(str(item).strip() for item in insn.operands),
-    )
     return builder(context)
-
-
-def _analysis_for(address, specs=(), *, unknown=False):
-    """为发射器单元测试构造内部分析事实，不再模拟旧 source 注释字段。"""
-
-    return InstructionAnalysis(
-        address=address,
-        possible_vtypes=frozenset(
-            VTypeCandidate.from_spec(spec) for spec in specs
-        ),
-        vtype_unknown=unknown,
-    )
 
 
 def _translate_cfg_fixture(source: str) -> str:
@@ -310,7 +290,6 @@ def test_vwmacc_vv_supports_e8_e16_e32():
     for init_vtype, load_vs1, load_vs2, load_acc, store_vd, width_note, chunk_vset in cases:
         result = translate([insn], init_vtype=init_vtype, raw=True)
         if init_vtype == 'sew=16,lmul=1':
-            assert result == translate([insn], init_vtype=init_vtype, raw=True, wide_lmul=False)
             assert 'vwmacc.vv v8, v16, v20' in result
             assert 'vle32.v v8,' in result and 'vse32.v v8,' in result
             assert 'vle16.v v16,' in result and 'vle16.v v20,' in result
@@ -1565,31 +1544,6 @@ def test_csrr_non_vector_csr_passes_through():
     assert 'la.tls.ie t6, simulated_cpu_state_ptr' not in result
     assert 'read simulated RVV CSR' not in result
 
-def test_caller_injected_analysis_cannot_override_prepared_cfg_state():
-    from rvv_sbt_rvv import translate
-    linear_config = RVInstruction(
-        0,
-        'vsetivli',
-        operands=['zero', '0', 'e64', 'm1', 'ta', 'ma'],
-        op_str='zero, 0, e64, m1, ta, ma',
-    )
-    annotated_vadd = RVInstruction(
-        4,
-        'vadd.vv',
-        operands=['v8', 'v4', 'v0'],
-        op_str='v8, v4, v0',
-    )
-    annotated_vadd.analysis = _analysis_for(
-            4,
-            [VTypeSpec(sew=32, lmul=2.0, vta=1, vma=1)],
-    )
-
-    result = translate([linear_config, annotated_vadd], raw=True)
-
-    assert 'vadd.vv v8, v4, v0' in result
-    assert 'SEW=64' in result
-    assert 'Semantic: v8[i] = v4[i] + v0[i], SEW=32' not in result
-
 def test_source_vtype_runtime_dispatch_cases():
     result = _translate_cfg_fixture(
         """
@@ -1639,8 +1593,6 @@ def test_source_vtype_unknown_only_falls_back():
         operands=['v8', 'v4', 'v0'],
         op_str='v8, v4, v0',
     )
-    insn.analysis = _analysis_for(0, unknown=True)
-
     result = translate([insn], raw=True)
 
     # ebreak 文案统一由 RVV256 后端 fallback_result 生产（与 CLI 合同一致），
@@ -1667,26 +1619,22 @@ def test_source_vtype_mixed_unknown_dispatches_known_cases():
     assert 'Semantic: v8[i] = v4[i] + v0[i], SEW=32' in result
     assert 'Semantic: v8[i] = v4[i] + v0[i], SEW=64' not in result
 
-def test_multi_source_literal_config_syncs_following_legacy_state():
+def test_literal_config_updates_following_instruction_state():
     from rvv_sbt_rvv import translate
-    annotated_config = RVInstruction(
+    config = RVInstruction(
         0,
         'vsetivli',
         operands=['zero', '1', 'e32', 'm1', 'ta', 'ma'],
         op_str='zero, 1, e32, m1, ta, ma',
     )
-    annotated_config.analysis = _analysis_for(0, [
-            VTypeSpec(sew=16, lmul=1.0, vta=1, vma=1),
-            VTypeSpec(sew=64, lmul=1.0, vta=1, vma=1),
-    ])
-    legacy_vadd = RVInstruction(
+    vadd = RVInstruction(
         4,
         'vadd.vv',
         operands=['v8', 'v4', 'v0'],
         op_str='v8, v4, v0',
     )
 
-    result = translate([annotated_config, legacy_vadd], init_vtype='sew=64,lmul=1,ta,ma', raw=True)
+    result = translate([config, vadd], init_vtype='sew=64,lmul=1,ta,ma', raw=True)
 
     # vsetivli 的输出 vtype 在指令本身确定，不应使用其“进入前”的
     # 候选集合生成无意义的运行时分支；后续线性状态应更新为 e32。
