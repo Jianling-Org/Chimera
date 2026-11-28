@@ -14,6 +14,7 @@ from riscv.extensions.rvv.translation.contracts import (
     LoweringStatus,
 )
 from riscv.extensions.rvv.translation.temps import TempRegisterAllocator
+from riscv.extensions.rvv.backends.rvv1024_transition.entry import TransitionContext
 from riscv.extensions.rvv.backends.rvv1024_transition.lowering import rvv1024_fallback_result
 from riscv.extensions.rvv.backends.rvv1024_transition.specs import TRANSITION_REGISTRY
 
@@ -50,7 +51,9 @@ def make_transition_profile(
 class RVV1024Dispatcher:
     """分发新路径首批 handler，并统一注入迁移 profile 与 CSR 收尾合同。"""
 
-    def __init__(self):
+    def __init__(self, *, entry_ready=False, cache_enabled=False):
+        self.entry_ready = entry_ready
+        self.cache_enabled = cache_enabled
         self._loop_counter = 0
         self._emission_session = None
         # Registry 在模块导入期构造且完全不可变；PreparedTranslation 因而可
@@ -102,7 +105,8 @@ class RVV1024Dispatcher:
 
         if emission_session is not None:
             self.bind_emission_session(emission_session)
-        return HandlerContext(
+        return TransitionContext(
+            entry_ready=self.entry_ready, cache_enabled=self.cache_enabled,
             instruction=insn,
             state=state,
             new_label=self.get_loop_label,

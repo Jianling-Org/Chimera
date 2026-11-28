@@ -74,6 +74,17 @@ PYTHONPATH=src python3 -c 'from riscv.frontend.analysis import analyze_structure
 `--state-base-mode helper` 时，状态基址 helper 也会在 `a0` 中收到对应
 profile；旧标量入口仍保留旧 ABI。
 
+RVV256→RVV1024 的 Initial-Exec 路径在满足控制流和局部跳转范围条件时使用
+冷热双入口和写穿向量缓存。外部重入始终进入 `branch_j_target_*` 冷入口；
+内部热入口为 `chimera_rvv1024_warm_*`。每条完成的源指令仍立即提交状态。
+含反向别名的程序使用 offset-map ABI v2，由配套的离线工具和 Runtime 处理。
+具体条件和验证边界见
+[`docs/DUAL_ENTRY.md`](docs/DUAL_ENTRY.md)。
+
+RVV1024→RVV256 也使用符合资格的冷热双入口，热符号为 `chimera_rvv256_warm_*`。
+默认组合复用源 vstart=0 条件、压缩静态配置并重叠 TLS 装载与寄存器保存；
+默认正向路径逐指令读取源数据。
+
 ## 文档导航
 
 长期设计、当前支持矩阵、状态 ABI、内部 CFG/vtype 分析、IME 展开合同和验证分层统一见 [`docs/README.md`](docs/README.md)。其中支持矩阵以当前 dispatcher 注册表为准，并明确区分“已注册”“形式受限”和“目标机语义已验证”；本 README 中的指令列表只作为快速入门。

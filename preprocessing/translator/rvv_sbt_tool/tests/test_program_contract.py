@@ -304,8 +304,8 @@ def test_program_mode_keeps_handler_labels_unique():
     functions = AsmParser().parse_string_functions(asm)
     output = translate_program(functions, source_file="handler_labels.objdump.s")
 
-    assert ".L_rvv256_vsetvli_skip_0:" in output
-    assert ".L_rvv256_vsetvli_skip_1:" in output
+    assert ".L_rvv256_vsetvli_min_done_0:" in output
+    assert ".L_rvv256_vsetvli_min_done_1:" in output
 
 
 def test_program_mode_stage1_remaining_contracts():

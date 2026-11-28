@@ -32,7 +32,7 @@ from riscv.extensions.rvv.translation.contracts import (
     LoweringResult,
     LoweringStatus,
 )
-from riscv.extensions.rvv.translation.vstart import apply_vstart_policy
+from riscv.extensions.rvv.backends.rvv256.entry import finish_instruction, RVV256Context
 from riscv.extensions.rvv.translation.temps import TempRegisterAllocationError
 
 
@@ -130,7 +130,7 @@ class RVV256Lowerer:
             elif insn.opcode == "vle32.v":
                 translated = emit_wide_memory(insn, state, allocator, dispatcher)
             else:
-                translated = emit_wide_hot_arithmetic(insn, state, allocator, dispatcher)
+                translated = emit_wide_hot_arithmetic(insn, state, allocator, dispatcher, entry_ready=isinstance(context, RVV256Context) and context.entry_ready)
             if translated is None:
                 raise InstructionValidationError(
                     insn,
@@ -143,7 +143,7 @@ class RVV256Lowerer:
         if self.wide_lmul:
             translated = self._first_candidate((
                 lambda: emit_wide_reduction(insn, state, allocator, dispatcher),
-                lambda: emit_wide_hot_arithmetic(insn, state, allocator, dispatcher),
+                lambda: emit_wide_hot_arithmetic(insn, state, allocator, dispatcher, entry_ready=isinstance(context, RVV256Context) and context.entry_ready),
                 lambda: emit_wide_arithmetic(insn, state, allocator, dispatcher, plan.spec),
                 lambda: emit_wide_memory(insn, state, allocator, dispatcher),
             ))
@@ -178,7 +178,7 @@ class RVV256Lowerer:
         try:
             return lower_assembly_builder(
                 context, plan, lambda bound: self._build_lines(bound, plan),
-                postprocessor=apply_vstart_policy,
+                postprocessor=finish_instruction,
             )
         except InstructionValidationError as exc:
             return rvv256_fallback_result(exc.status, exc.diagnostic)

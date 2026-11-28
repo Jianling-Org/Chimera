@@ -18,6 +18,7 @@ from riscv.extensions.rvv.translation.contracts import (
     LoweringStatus,
 )
 from riscv.frontend.model import RVInstruction
+from riscv.extensions.rvv.backends.rvv256.entry import RVV256Context
 
 
 def make_rvv256_profile(
@@ -53,7 +54,7 @@ class RVV256Dispatcher:
     registry 的 ``InstructionSpec.category`` 派生，不再保存兼容 handler 表。
     """
 
-    def __init__(self, wide_lmul: bool = True):
+    def __init__(self, wide_lmul: bool = True, *, entry_ready: bool = False):
         """初始化 profile 专用 registry 和只读能力视图。
 
         ``wide_lmul=True`` 是默认宽 LMUL profile；``False`` 保留既有
@@ -61,6 +62,7 @@ class RVV256Dispatcher:
         能力和 lowering 选择不同。
         """
 
+        self.entry_ready = entry_ready
         self._loop_counter = 0
         self._emission_session = None
         self.wide_lmul = bool(wide_lmul)
@@ -76,7 +78,8 @@ class RVV256Dispatcher:
     ) -> HandlerContext:
         if emission_session is not None:
             self.bind_emission_session(emission_session)
-        return HandlerContext(
+        return RVV256Context(
+            entry_ready=self.entry_ready,
             instruction=insn,
             state=state,
             new_label=self.get_loop_label,

@@ -527,6 +527,7 @@ def emit_wide_hot_arithmetic(
     state: StateTracker,
     allocator: SimulatedStateLayout,
     new_label,
+    *, entry_ready: bool = False,
 ) -> list[str] | None:
     """
     生成真实 llama 热点的异构 widening 与 scalar/immediate 宽路径。
@@ -630,14 +631,32 @@ def emit_wide_hot_arithmetic(
             return None
         if plan is None:
             return None
+        if entry_ready:
+            # VL is dead after vset; reuse its GPR for operand addresses.
+            value = temps.alloc_gpr()
+            _load_vl_from_csr(lines, value, value)
+            _emit_vtype(lines, value, plan)
+            dst_group, src_group = plan.group_bases
+            dst_ptr = temps.alloc_gpr()
+            _emit_state_ptr(lines, dst_ptr, allocator.get_offset(vd))
+            lines.append(f"    vle16.v {dst_group}, ({dst_ptr})")
+            if vd == vs2:
+                src_group = dst_group
+            else:
+                _emit_state_ptr(lines, value, allocator.get_offset(vs2))
+                lines.append(f"    vle16.v {src_group}, ({value})")
+            lines.append(f"    vmacc.vx {dst_group}, {scalar}, {src_group}")
+            lines.append(f"    vse16.v {dst_group}, ({dst_ptr})")
+            return lines
+
         dst_group, src_group = plan.group_bases
         dst_ptr, src_ptr = state_pointer(vd), state_pointer(vs2)
         remaining = temps.alloc_gpr()
         start = temps.alloc_gpr()
         _load_vl_from_csr(lines, remaining, start)
+        end = new_label("wide_vmacc_vx_end")
         _emit_state_ptr(lines, start, CSR_OFFSETS["vstart"])
         lines.append(f"    ld      {start}, 0({start})")
-        end = new_label("wide_vmacc_vx_end")
         lines.append(f"    bgeu    {start}, {remaining}, {end}")
         lines.append(f"    sub     {remaining}, {remaining}, {start}")
         lines.append(f"    slli    {start}, {start}, 1")

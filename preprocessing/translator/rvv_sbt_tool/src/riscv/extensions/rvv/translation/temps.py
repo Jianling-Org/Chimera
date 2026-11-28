@@ -41,6 +41,14 @@ def capture_clobbers() -> Iterator[ClobberCapture]:
         _ACTIVE_CAPTURE.reset(token)
 
 
+def current_vector_clobbers() -> frozenset[str]:
+    """Return allocated target registers from the current lowering scope."""
+    capture = _ACTIVE_CAPTURE.get()
+    if capture is None:
+        raise RuntimeError("vector clobbers require an active lowering capture")
+    return frozenset(capture.vregs)
+
+
 def record_gpr(register: str) -> None:
     capture = _ACTIVE_CAPTURE.get()
     if capture is not None:

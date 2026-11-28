@@ -41,6 +41,11 @@ planner 在构造 `TranslationPipeline` 时固定，`prepare()` 不接受临时�
 | `extensions/rvv/backends/` | scalar、rvv256、rvv1024_transition | 后端互不依赖；validation/operands 不导入 handlers |
 | `extensions/spacemit_ime/` | A100 IME 展开入口（`translation.py`、`backend.py`、`rearrange.py`、`block.py`） | 复用 `TranslationPipeline.prepare` 与同一 `HandlerRegistry` 合同，但**不**使用 `simulated_cpu_state` 布局 |
 
+两向的 `TransitionProgramEmitter` 和 `RVV256ProgramEmitter` 复用
+`translation/dual_entry.py` 的入口图及流式程序包装，按函数选择冷热双入口。
+后端分别定义 ready 条件；正向不默认缓存数据，反向使用写穿缓存。
+入口合同与 offset-map ABI v2 见 [DUAL_ENTRY.md](DUAL_ENTRY.md)。
+
 完整 pipeline 和 ProgramEmitter 是当前 RVV 场景的组合者。扩展点首先体现在
 共用程序处理能力可以独立使用，尚未建立多扩展自动注册和组合框架。
 

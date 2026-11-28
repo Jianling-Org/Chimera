@@ -27,7 +27,7 @@ from riscv.frontend.parser import AsmParser
 from riscv.extensions.rvv.translation.pipeline import EmissionOptions, PreparedTranslation, TranslationPipeline
 from riscv.extensions.rvv.analysis.config import StateTracker
 from riscv.extensions.rvv.runtime.layout import SimulatedStateLayout
-from riscv.extensions.rvv.translation.emitter import ProgramEmitter
+from riscv.extensions.rvv.backends.rvv256.emitter import RVV256ProgramEmitter
 from riscv.extensions.rvv.runtime.access import StateAccessEmitter
 from riscv.extensions.rvv.runtime.contract import RVV1024_TO_RVV256
 from riscv.extensions.rvv.backends.rvv256.backend import RVV256Dispatcher
@@ -55,15 +55,15 @@ DEFAULT_JAL_RANGE_FIXUP_COMPILER_ARGS = (
 
 def _make_emitter(
     *, vlenb: int = 128, state_base_mode: str = "initial-exec"
-) -> ProgramEmitter:
+) -> RVV256ProgramEmitter:
     """构造 1024→256 发射器，并固定跨运行时的状态 ABI 参数。
 
-    入口不再通过继承覆写通用 emitter。模拟状态仍按每个逻辑 vreg 128 字节
+    符合条件的函数使用冷热双入口。模拟状态仍按每个逻辑 vreg 128 字节
     解释；profile=1 同时写入 ret/jalr/jr 的地址查表调用，不能与反向过渡
     后端的状态符号或 lookup profile 混用。
     """
 
-    return ProgramEmitter(
+    return RVV256ProgramEmitter(
         vlenb=vlenb,
         state_base_mode=state_base_mode,
         state_symbol=RVV1024_TO_RVV256.state_symbol,

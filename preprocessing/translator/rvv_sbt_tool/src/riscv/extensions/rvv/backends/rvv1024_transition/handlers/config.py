@@ -18,8 +18,10 @@ from typing import List
 
 from riscv.frontend.literals import parse_integer_literal
 from riscv.extensions.rvv.translation.contracts import InstructionValidationError
-from riscv.extensions.rvv.runtime.access import emit_clear_vstart
+from riscv.extensions.rvv.runtime.access import STATE_BASE_MARKER, emit_clear_vstart
 from riscv.extensions.rvv.analysis.config import StateTracker
+from riscv.extensions.rvv.backends.rvv1024_transition.entry import TransitionContext
+from riscv.extensions.rvv.backends.rvv1024_transition.cache import update_vl, set_typed_vl, restore_typed_vl
 
 from riscv.extensions.rvv.translation.vtype_decode import emit_vlmax_from_vtype
 
@@ -31,6 +33,15 @@ from riscv.extensions.rvv.backends.rvv1024_transition.operands import _validate_
 from riscv.extensions.rvv.backends.rvv1024_transition.state_view import (
     SOURCE_VLENB, CSR_OFFSETS, emit_csr_address, emit_load_csr, emit_store_csr,
 )
+
+
+def _cache_vl(lines, context, value, address=None):
+    if isinstance(context, TransitionContext) and context.entry_ready and context.cache_enabled:
+        update_vl(lines, value)
+        if context.instruction.opcode == "vsetvl":
+            restore_typed_vl(lines, value, address)
+        else:
+            set_typed_vl(lines, value, context.state.sew)
 
 
 def _snapshot_state(state: StateTracker) -> tuple:
@@ -101,11 +112,14 @@ def _build_vsetvli_lines(context) -> list[str]:
     lines: List[str] = [
         f"    # 源 RVV256 vsetvli: {insn.op_str} (VLMAX={vlmax})",
     ]
+    warm_preserving = (isinstance(context, TransitionContext) and context.entry_ready
+                       and rs1_is_zero and rd_is_zero)
+
     try:
         temps = context.temp_register_allocator
         value_reg = temps.alloc_gpr()
         result_reg = value_reg
-        addr_reg = temps.alloc_gpr()
+        addr_reg = "t6" if warm_preserving else temps.alloc_gpr()
 
         # x0,x0 是唯一需要读取旧 vtype 的情况。此时 VLMAX 由运行时旧值
         # 推导，不能以翻译期静态状态替代，否则跨 CFG 入口会误判。
@@ -113,7 +127,12 @@ def _build_vsetvli_lines(context) -> list[str]:
             old_vtype = value_reg
             invalid_label = new_label("vsetvli_x0_x0_invalid_vlmax")
             check_done_label = new_label("vsetvli_x0_x0_check_done")
-            emit_load_csr(lines, old_vtype, addr_reg, "vtype")
+            if warm_preserving:
+                lines.extend((f"    li      {value_reg}, {CSR_OFFSETS['vstart']:#x}",
+                              f"    add     t6, t6, {value_reg}  # {STATE_BASE_MARKER}",
+                              f"    ld      {old_vtype}, {CSR_OFFSETS['vtype'] - CSR_OFFSETS['vstart']}(t6)"))
+            else:
+                emit_load_csr(lines, old_vtype, addr_reg, "vtype")
             # Keep vill and reserved bits in the comparison; only ta/ma are irrelevant.
             lines.append(f"    andi    {old_vtype}, {old_vtype}, -193")
             matching_vtypes = []
@@ -140,19 +159,23 @@ def _build_vsetvli_lines(context) -> list[str]:
 
         # 每种合法 AVL 形式都更新 vtype；保留源端 ta/ma 位，不能把目标临时
         # 执行采用的 tu,mu 策略写回为客体可见的 vtype。
-        if not (rs1_is_zero and rd_is_zero):
-            emit_csr_address(lines, addr_reg, "vstart")
-        lines.append(f"    sd      zero, 0({addr_reg})              # CSR.vstart = 0 after vset")
+        if not warm_preserving:
+            if not (rs1_is_zero and rd_is_zero):
+                emit_csr_address(lines, addr_reg, "vstart")
+            lines.append(f"    sd      zero, 0({addr_reg})              # CSR.vstart = 0 after vset")
         lines.append(f"    li      {value_reg}, {vtype_value:#x}       # 源 CSR.vtype")
         vtype_offset = CSR_OFFSETS["vtype"] - CSR_OFFSETS["vstart"]
         lines.append(f"    sd      {value_reg}, {vtype_offset}({addr_reg})       # 源 CSR.vtype")
 
         if rs1_is_zero and rd_is_zero:
             lines.append("    # rs1=x0 且 rd=x0：CSR.vl 保持原值")
+            if warm_preserving and context.cache_enabled:
+                set_typed_vl(lines, "zero", state.sew)
         elif rs1_is_zero:
             lines.append(f"    li      {result_reg}, {vlmax}           # VL = VLMAX")
             vl_offset = CSR_OFFSETS["vl"] - CSR_OFFSETS["vstart"]
             lines.append(f"    sd      {result_reg}, {vl_offset}({addr_reg})       # 源 CSR.vl")
+            _cache_vl(lines, context, result_reg)
             lines.append(f"    mv      {rd}, {result_reg}              # rd = VL")
         else:
             skip_label = new_label("vsetvli_min_done")
@@ -162,6 +185,7 @@ def _build_vsetvli_lines(context) -> list[str]:
             lines.append(f"{skip_label}:")
             vl_offset = CSR_OFFSETS["vl"] - CSR_OFFSETS["vstart"]
             lines.append(f"    sd      {result_reg}, {vl_offset}({addr_reg})       # 源 CSR.vl")
+            _cache_vl(lines, context, result_reg)
             if not rd_is_zero:
                 lines.append(f"    mv      {rd}, {result_reg}              # rd = VL")
     except ValueError as error:
@@ -230,6 +254,7 @@ def _build_vsetivli_lines(context) -> list[str]:
         lines.append(f"    li      {result_reg}, {min(uimm, vlmax)}           # VL = min(uimm, VLMAX)")
         vl_offset = CSR_OFFSETS["vl"] - CSR_OFFSETS["vstart"]
         lines.append(f"    sd      {result_reg}, {vl_offset}({addr_reg})       # 源 CSR.vl")
+        _cache_vl(lines, context, result_reg)
         if not rd_is_zero:
             lines.append(f"    mv      {rd}, {result_reg}              # rd = VL")
     except ValueError as error:
@@ -344,6 +369,7 @@ def _build_vsetvl_lines(context) -> list[str]:
         if not keep_vl:
             emit_store_csr(lines, sew_or_vl, addr_reg, "vl")
         emit_clear_vstart(lines, addr_reg)
+        _cache_vl(lines, context, sew_or_vl, addr_reg)
         if not rd_is_zero:
             lines.append(f"    mv      {rd}, {sew_or_vl}              # rd = VL")
 
@@ -355,6 +381,7 @@ def _build_vsetvl_lines(context) -> list[str]:
         lines.append(f"    li      {sew_or_vl}, 0")
         emit_store_csr(lines, sew_or_vl, addr_reg, "vl")
         emit_clear_vstart(lines, addr_reg)
+        _cache_vl(lines, context, sew_or_vl, addr_reg)
         if not rd_is_zero:
             lines.append(f"    mv      {rd}, {sew_or_vl}")
         lines.append(f"{done_label}:")

@@ -487,13 +487,12 @@ def test_vsetvli_x0_x0_keeps_vl_without_static_vlmax_reject():
                           op_str='vsetvli zero, zero, e32, m1, ta, ma', )
     lines = _invoke_builder(_build_vsetvli_lines, insn, state, alloc)
     code = '\n'.join(lines)
-    assert '# vl unchanged' in code
+    assert not re.search(r'sd\s+\w+, 32\(', code)
     assert '# ERROR' not in code
-    assert 'runtime check: vsetvli x0,x0 requires unchanged VLMAX' in code
-    assert 'old CSR.vtype for x0,x0 VLMAX check' in code
-    assert 'new VLMAX' in code
+    assert 'vsetvli_x0_x0_valid' in code
+    assert re.search(r'ld\s+\w+, 40\(', code)
     assert 'ebreak' in code
-    assert 'CSR.vtype = vtype' in code
+    assert re.search(r'sd\s+\w+, 40\(', code)
     assert 'CSR.vl = VLMAX' not in code
     assert 'CSR.vl = VL' not in code
     assert state.sew == 32 and state.lmul == 1.0
@@ -506,14 +505,12 @@ def test_vsetvli_x0_x0_fractional_lmul_equal_vlmax():
     lines = _invoke_builder(_build_vsetvli_lines, insn, state, alloc)
     code = '\n'.join(lines)
     assert '# ERROR' not in code
-    assert 'runtime check: vsetvli x0,x0 requires unchanged VLMAX' in code
-    # 分数 LMUL 走右移分支（共享 vtype_decode 发射器）。
-    assert '# 分数 LMUL' in code
-    assert 'new VLMAX' in code and ', 64' in code
+    assert 'vsetvli_x0_x0_valid' in code
+    assert 'xori' in code and 'ebreak' in code
     assert 'lmul-4' not in code
     assert 'lmul_enc-4' not in code
     assert 'lmul_enc - 4' not in code
-    assert '# vl unchanged' in code
+    assert not re.search(r'sd\s+\w+, 32\(', code)
 
 def test_vsetvli_x0_x0_translate_honors_init_vtype():
     from rvv_sbt_rvv import translate
@@ -521,11 +518,11 @@ def test_vsetvli_x0_x0_translate_honors_init_vtype():
                           op_str='vsetvli zero, zero, e32, mf2, ta, ma', )
 
     result = translate([insn], init_vtype='0', raw=True)
-    assert '# vl unchanged' in result
+    assert not re.search(r'sd\s+\w+, 32\(', result)
     assert '# ERROR' not in result
-    assert 'runtime check: vsetvli x0,x0 requires unchanged VLMAX' in result
-    assert 'old CSR.vtype for x0,x0 VLMAX check' in result
-    assert 'CSR.vtype = vtype' in result
+    assert 'vsetvli_x0_x0_valid' in result
+    assert re.search(r'ld\s+\w+, 40\(', result)
+    assert re.search(r'sd\s+\w+, 40\(', result)
 
 def test_single_function_tls_state_base_load():
     from rvv_sbt_rvv import translate
@@ -1660,8 +1657,8 @@ def test_vsetvli_zero_zero_no_longer_requires_source_vtype():
     result = translate([linear_config, vset_insn], raw=True)
 
     assert '# ERROR' not in result
-    assert 'runtime check: vsetvli x0,x0 requires unchanged VLMAX' in result
-    assert '# vl unchanged' in result
+    assert 'vsetvli_x0_x0_valid' in result
+    assert not re.search(r'sd\s+\w+, 32\(', result.split('# vsetvli ', 1)[1])
     assert 'vsetvli zero, zero, e32, mf2, ta, ma' in result
 
 def test_scalar_unaffected():

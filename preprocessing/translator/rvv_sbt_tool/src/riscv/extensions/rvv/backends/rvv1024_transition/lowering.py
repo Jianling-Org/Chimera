@@ -6,9 +6,9 @@ from riscv.extensions.rvv.instruction import is_vector_instruction, is_config_in
 from riscv.extensions.rvv.translation.temps import (
     TempRegisterAllocationError, TempRegisterAllocator,
 )
-from riscv.extensions.rvv.backends.rvv1024_transition import state_view
+from riscv.extensions.rvv.backends.rvv1024_transition import state_view, cache
 from riscv.extensions.rvv.backends.rvv1024_transition.entry import (
-    EntryVSet, EntryVSetResult,
+    EntryVSet, EntryVSetResult, TransitionContext, outgoing_ready,
 )
 from riscv.extensions.rvv.backends.rvv1024_transition.execution import _emit_execution_vsetvl
 from riscv.extensions.rvv.backends.rvv1024_transition.temp_regs import RegisterAllocationError
@@ -57,14 +57,26 @@ class TransitionLowerer:
         plan: LoweringPlan,
         fragments: AssemblyFragments,
         *,
+        cache_updated: bool = False,
         entry_vset: EntryVSet | None = None,
     ) -> AssemblyFragments:
         """在每个迁移入口施加 profile guard，并维护 vcsr/vstart 写回。"""
         insn = context.instruction
+        ready = isinstance(context, TransitionContext) and context.entry_ready
+        caching = isinstance(context, TransitionContext) and context.cache_enabled
         lines = list(fragments.body_lines)
         delayed_semantic_result = list(fragments.post_state_lines)
         if not lines:
             return AssemblyFragments((), tuple(delayed_semantic_result))
+        if ready and cache_updated:
+            # Cached forms only update vector payload and have no scalar result.
+            # Their immediate write-through preserves the proven zero source
+            # vstart; t6 may already hold the final destination address.
+            return AssemblyFragments(tuple(lines), tuple(delayed_semantic_result))
+        if ready and (is_config_instruction(insn) or not is_vector_instruction(insn)):
+            # Ready config/CSR builders need neither an entry guard nor a data
+            # postlude. Do not report unused guard temporaries as clobbers.
+            return AssemblyFragments(tuple(lines), tuple(delayed_semantic_result))
         if entry_vset is None:
             temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
             state_vlenb_reg = temps.alloc_gpr()
@@ -79,13 +91,14 @@ class TransitionLowerer:
         reject_label = context.new_label("profile_reject")
         done_label = context.new_label("profile_ok")
         guarded: list[str] = []
-        guarded.append(f"    # RVV256→RVV1024 迁移 profile guard: {insn.opcode}")
-        state_view.emit_profile_guard(
-            guarded, state_vlenb_reg, hardware_vlenb_reg, vstart_reg,
-            scratch_reg, reject_label,
-            require_zero_vstart=plan.spec.vstart_policy is VStartPolicy.REQUIRE_ZERO,
-            success_label=done_label,
-        )
+        if not ready:
+            guarded.append(f"    # RVV256→RVV1024 迁移 profile guard: {insn.opcode}")
+            state_view.emit_profile_guard(
+                guarded, state_vlenb_reg, hardware_vlenb_reg, vstart_reg,
+                scratch_reg, reject_label,
+                require_zero_vstart=plan.spec.vstart_policy is VStartPolicy.REQUIRE_ZERO,
+                success_label=done_label,
+            )
 
         # CSR operations preserve vstart; config builders reset it before rd.
         is_data_vector = is_vector_instruction(insn) and not is_config_instruction(insn)
@@ -95,13 +108,15 @@ class TransitionLowerer:
             None,
         )
         if entry_vset is not None:
+            if ready:
+                state_view.emit_csr_address(guarded, scratch_reg, "vstart")
             vl_offset = state_view.CSR_OFFSETS["vl"] - state_view.CSR_OFFSETS["vstart"]
             guarded.append(f"    ld      {state_vlenb_reg}, {vl_offset}({scratch_reg})       # 源 CSR.vl")
             _emit_execution_vsetvl(
                 guarded, state_vlenb_reg, entry_vset.sew, entry_vset.lmul_token,
                 active_commit=entry_vset.active_commit,
             )
-        if is_data_vector:
+        if is_data_vector and not ready:
             # A CSR write can serialize execution; equal state needs no write.
             vcsr_offset = state_view.CSR_OFFSETS["vcsr"] - state_view.CSR_OFFSETS["vstart"]
             csr_equal = context.new_label("vcsr_equal")
@@ -123,15 +138,22 @@ class TransitionLowerer:
             if "vcsr" in plan.spec.state_writes:
                 guarded.append(f"    csrr    {state_vlenb_reg}, vcsr       # 捕获目标执行后的 vcsr")
                 state_view.emit_store_csr(guarded, state_vlenb_reg, scratch_reg, "vcsr")
-            if (
-                "store" not in plan.spec.category
-                and plan.spec.vstart_policy is VStartPolicy.REQUIRE_ZERO
+            if "store" not in plan.spec.category and (
+                ready or plan.spec.vstart_policy is VStartPolicy.REQUIRE_ZERO
             ):
                 # Non-store data builders only commit payload, scalar results,
                 # vcsr or FOF vl. None can overwrite canonical vstart.
                 guarded.append("    # Guarded zero source vstart remains zero: this lowering cannot write that slot.")
             else:
                 state_view.emit_clear_state_vstart(guarded, scratch_reg)
+
+        if caching and is_data_vector and outgoing_ready(
+            plan.spec, plan.spec.semantic_outputs(context, plan), ready
+        ) and not cache_updated:
+            if ready:
+                cache.refresh(guarded, context, plan, state_vlenb_reg, scratch_reg)
+            else:
+                cache.initialize(guarded, state_vlenb_reg, scratch_reg)
 
         # 客体标量结果若写 t6，必须等状态写回完成后再提交。
         guarded.extend(delayed_semantic_result)
@@ -146,10 +168,16 @@ class TransitionLowerer:
             raise TypeError(
                 f"{plan.spec.opcode} 的过渡规格缺少 assembly builder"
             )
+        cache_updated = False
         entry_vset = None
 
         def build(bound):
-            nonlocal entry_vset
+            nonlocal cache_updated, entry_vset
+            if isinstance(bound, TransitionContext) and bound.entry_ready and bound.cache_enabled:
+                result = cache.emit_cached(bound, plan)
+                if result is not None:
+                    cache_updated = True
+                    return result
             result = builder(bound)
             if isinstance(result, EntryVSetResult):
                 entry_vset = result.entry_vset
@@ -159,7 +187,7 @@ class TransitionLowerer:
         def postprocess(bound, bound_plan, fragments):
             return self._postprocess(
                 bound, bound_plan, fragments,
-                entry_vset=entry_vset,
+                cache_updated=cache_updated, entry_vset=entry_vset,
             )
 
         try:

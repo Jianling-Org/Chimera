@@ -5,6 +5,7 @@ from riscv.frontend.literals import parse_integer_literal
 from riscv.extensions.rvv.analysis.model import LEGAL_LMULS
 from riscv.frontend.model import RVInstruction
 from riscv.extensions.rvv.analysis.config import StateTracker
+from riscv.extensions.rvv.backends.rvv256.entry import RVV256Context
 from riscv.extensions.rvv.translation.contracts import InstructionValidationError
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
 from riscv.extensions.rvv.runtime.access import emit_clear_vstart
@@ -35,183 +36,71 @@ def _validate_backend_vtype(state: StateTracker, insn: RVInstruction) -> str | N
 
 
 
-def _build_vsetvli_lines(context) -> list[str]:
-    """
-    翻译 vsetvli 指令 (vtype 从操作数字面量静态可知)
-
-    格式: vsetvli rd, rs1, e64, m8, ta, ma
-    语义:
-        1. rs1 != x0: vl = min(rs1, VLMAX), rd = vl
-        2. rs1 == x0 && rd != x0: vl = VLMAX, rd = vl
-        3. rs1 == x0 && rd == x0: 保持 vl 不变，仅更新 vtype
-    """
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    lines = []
-    operands = insn.operands
-
-    if len(operands) < 3:
-        raise InstructionValidationError(insn, f"Invalid operands for vsetvli: {insn.op_str}")
-
-    rd = operands[0]
-    rs1 = operands[1]
-
-    snapshot = _snapshot_state(state)
-    state.update(insn)
-
-    rd_is_zero = (rd == 'zero' or rd == 'x0')
-    rs1_is_zero = (rs1 == 'zero' or rs1 == 'x0')
-
-    error = _validate_backend_vtype(state, insn)
-    if error is not None:
-        _restore_state(state, snapshot)
-        raise InstructionValidationError(insn, error)
-
-    vlmax = state.get_vlmax()
-
-    vtype_value = state.get_vtype_value()
-    vl_offset = CSR_OFFSETS['vl']
-    vtype_offset = CSR_OFFSETS['vtype']
-
-    temps = context.temp_register_allocator
-    value_reg = temps.alloc_gpr()
-    result_reg = temps.alloc_gpr()
-    addr_reg = temps.alloc_gpr()
-
-    lines.append(f"    # vsetvli {insn.op_str} (256-bit mode, VLMAX={vlmax})")
-
-    if rs1_is_zero and rd_is_zero:
-        old_vtype = temps.alloc_gpr()
-        old_vlmax = temps.alloc_gpr()
-        sew_reg = temps.alloc_gpr()
-        base_reg = temps.alloc_gpr()
-        lmul_reg = temps.alloc_gpr()
-        tmp_reg = temps.alloc_gpr()
-        invalid_label = new_label("vsetvli_x0_x0_invalid_vlmax")
-        check_done_label = new_label("vsetvli_x0_x0_check_done")
-
-        lines.append("    # runtime check: vsetvli x0,x0 requires unchanged VLMAX")
-        lines.append(f"    li      {addr_reg}, {vtype_offset:#x}")
-        lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-        lines.append(f"    ld      {old_vtype}, 0({addr_reg})      # old CSR.vtype for x0,x0 VLMAX check")
-        emit_vlmax_from_vtype(lines, vtype_reg=old_vtype, out_reg=old_vlmax, sew_reg=sew_reg, base_reg=base_reg, lmul_reg=lmul_reg, tmp_reg=tmp_reg, source_vlenb=allocator.vlenb, invalid_label=invalid_label, new_label=new_label, prefix="vsetvli_x0_x0_old_vlmax")
-        lines.append(f"    li      {tmp_reg}, {vlmax}              # new VLMAX")
-        lines.append(f"    bne     {old_vlmax}, {tmp_reg}, {invalid_label}")
-        lines.append(f"    j       {check_done_label}")
-        lines.append(f"{invalid_label}:")
-        lines.append("    ebreak")
-        lines.append(f"{check_done_label}:")
-
-    # 写入 vtype CSR
-    emit_clear_vstart(lines, addr_reg)
-    lines.append(f"    li      {value_reg}, {vtype_value}       # vtype = {vtype_value:#x}")
-    lines.append(f"    li      {addr_reg}, {vtype_offset:#x}")
-    lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-    lines.append(f"    sd      {value_reg}, 0({addr_reg})              # CSR.vtype = vtype")
-
-    if rs1_is_zero and rd_is_zero:
-        # 情况3: 保持 vl 不变
-        lines.append(f"    # vl unchanged")
-    elif rs1_is_zero and not rd_is_zero:
-        # 情况2: vl = VLMAX
-        lines.append(f"    li      {result_reg}, {vlmax}           # VL = VLMAX")
-        lines.append(f"    li      {addr_reg}, {vl_offset:#x}")
-        lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-        lines.append(f"    sd      {result_reg}, 0({addr_reg})              # CSR.vl = VLMAX")
-        lines.append(f"    mv      {rd}, {result_reg}")
-    else:
-        # 情况1: vl = min(rs1, VLMAX)
-        lines.append(f"    li      {value_reg}, {vlmax}            # value_reg = VLMAX")
-        lines.append(f"    mv      {result_reg}, {value_reg}")
-        skip_label = new_label("vsetvli_skip")
-        lines.append(f"    bltu    {value_reg}, {rs1}, {skip_label}")
-        lines.append(f"    mv      {result_reg}, {rs1}")
-        lines.append(f"{skip_label}:")
-        lines.append(f"    li      {addr_reg}, {vl_offset:#x}")
-        lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-        lines.append(f"    sd      {result_reg}, 0({addr_reg})              # CSR.vl = VL")
-        if not rd_is_zero:
-            lines.append(f"    mv      {rd}, {result_reg}")
-
-    lines.append("")
-    return lines
-
-
-def _build_vsetivli_lines(context) -> list[str]:
-    """
-    翻译 vsetivli 指令 (立即数版本)
-
-    格式: vsetivli rd, uimm, e64, m1, ta, ma
-    语义: vl = min(uimm, VLMAX), rd = vl
-    """
-    insn = context.instruction
-    state = context.state
-    new_label = context.new_label
-    lines = []
-    operands = insn.operands
-
-    if len(operands) < 3:
-        raise InstructionValidationError(insn, f"Invalid operands for vsetivli: {insn.op_str}")
-
-    rd = operands[0]
-    uimm_str = operands[1]
-
-    rd_is_zero = (rd == 'zero' or rd == 'x0')
-
-    try:
-        uimm = parse_integer_literal(uimm_str)
-    except ValueError:
-        raise InstructionValidationError(insn, f"Invalid uimm for vsetivli: {insn.op_str}")
-
-    if not 0 <= uimm <= 31:
-        raise InstructionValidationError(insn, f"vsetivli uimm out of range (0..31): {insn.op_str}")
-
+def _build_static_config(context, *, immediate):
+    insn, state = context.instruction, context.state
+    rd, avl = insn.operands[:2]
+    rd_zero = rd in {"zero", "x0"}
+    avl_zero = not immediate and avl in {"zero", "x0"}
+    preserving = rd_zero and avl_zero
     snapshot = _snapshot_state(state)
     state.update(insn)
     error = _validate_backend_vtype(state, insn)
     if error is not None:
         _restore_state(state, snapshot)
         raise InstructionValidationError(insn, error)
-
-    vlmax = state.get_vlmax()
-    vtype_value = state.get_vtype_value()
-    vl_offset = CSR_OFFSETS['vl']
-    vtype_offset = CSR_OFFSETS['vtype']
-
+    vlmax, vtype = state.get_vlmax(), state.get_vtype_value()
+    vl_offset = CSR_OFFSETS["vl"] - CSR_OFFSETS["vstart"]
+    type_offset = CSR_OFFSETS["vtype"] - CSR_OFFSETS["vstart"]
     temps = context.temp_register_allocator
-    value_reg = temps.alloc_gpr()    # vtype / vlmax 值
-    imm_reg = temps.alloc_gpr()      # uimm 立即数
-    result_reg = temps.alloc_gpr()   # 最终 vl
-    addr_reg = temps.alloc_gpr()     # CSR 地址
-
-    lines.append(f"    # vsetivli {insn.op_str} (256-bit mode, uimm={uimm}, VLMAX={vlmax})")
-
-    # 写入 vtype CSR
-    emit_clear_vstart(lines, addr_reg)
-    lines.append(f"    li      {value_reg}, {vtype_value}       # vtype = {vtype_value:#x}")
-    lines.append(f"    li      {addr_reg}, {vtype_offset:#x}")
-    lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-    lines.append(f"    sd      {value_reg}, 0({addr_reg})              # CSR.vtype = vtype")
-
-    # vl = min(uimm, VLMAX)
-    lines.append(f"    li      {value_reg}, {vlmax}            # value_reg = VLMAX")
-    lines.append(f"    li      {imm_reg}, {uimm}               # imm_reg = {uimm}")
-    lines.append(f"    mv      {result_reg}, {value_reg}")
-    skip_label = new_label("vsetivli_skip")
-    lines.append(f"    bltu    {value_reg}, {imm_reg}, {skip_label}")
-    lines.append(f"    mv      {result_reg}, {imm_reg}")
-    lines.append(f"{skip_label}:")
-    lines.append(f"    li      {addr_reg}, {vl_offset:#x}")
-    lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-    lines.append(f"    sd      {result_reg}, 0({addr_reg})              # CSR.vl = VL")
-
-    if not rd_is_zero:
-        lines.append(f"    mv      {rd}, {result_reg}")
-
-    lines.append("")
+    value, address = temps.alloc_gpr(), temps.alloc_gpr()
+    lines = [f"    # {insn.opcode} {insn.op_str} (256-bit mode, VLMAX={vlmax})",
+             f"    li      {address}, {CSR_OFFSETS['vstart']:#x}",
+             f"    add     {address}, t6, {address}"]
+    if preserving:
+        valid = context.new_label("vsetvli_x0_x0_valid")
+        lines.extend((f"    ld      {value}, {type_offset}({address})",
+                      f"    andi    {value}, {value}, -193"))
+        # Only ta/ma are ignored. Equality retains vill and reserved-bit rejection.
+        previous = 0
+        for sew in (8, 16, 32, 64):
+            for lmul in LEGAL_LMULS:
+                if int(context.layout.vlenb * 8 * lmul / sew) != vlmax:
+                    continue
+                trial = StateTracker(vlenb=context.layout.vlenb)
+                trial.apply_init_vtype(f"sew={sew},lmul={lmul:g},tu,mu")
+                expected = trial.get_vtype_value()
+                lines.extend((f"    xori    {value}, {value}, {previous ^ expected}",
+                              f"    beqz    {value}, {valid}"))
+                previous = expected
+        lines.extend(("    ebreak", f"{valid}:"))
+    if not (isinstance(context, RVV256Context) and context.entry_ready):
+        lines.append(f"    sd      zero, 0({address})")
+    lines.extend((f"    li      {value}, {vtype}",
+                  f"    sd      {value}, {type_offset}({address})"))
+    if not preserving:
+        if immediate:
+            requested = parse_integer_literal(avl)
+            if not 0 <= requested <= 31:
+                raise InstructionValidationError(insn, f"vsetivli uimm out of range: {avl}")
+            lines.append(f"    li      {value}, {min(requested, vlmax)}")
+        else:
+            lines.append(f"    li      {value}, {vlmax}")
+            if not avl_zero:
+                done = context.new_label("vsetvli_min_done")
+                lines.extend((f"    bltu    {value}, {avl}, {done}",
+                              f"    mv      {value}, {avl}", f"{done}:"))
+        lines.append(f"    sd      {value}, {vl_offset}({address})")
+        if not rd_zero:
+            lines.append(f"    mv      {rd}, {value}")
     return lines
+
+
+def _build_vsetvli_lines(context):
+    return _build_static_config(context, immediate=False)
+
+
+def _build_vsetivli_lines(context):
+    return _build_static_config(context, immediate=True)
 
 
 def _build_vsetvl_lines(context) -> list[str]:

@@ -3,8 +3,8 @@
 
 这不是把 RVV256 客体永久重写为另一份 RVV1024 程序。它生成的是迁移期间
 可从任意 ``branch_j_target_<offset>`` 进入的完整过渡实现：每条源 V 指令
-立即把完整源状态提交到紧凑 RVV256 state。默认每个源 PC 只有一个独立
-检查和装载状态的入口，保持既有 offset-map ABI v1 接口。
+立即把完整源状态提交到紧凑 RVV256 state。每个源 PC 的冷入口独立检查和装载状态；内部热入口复用已提交状态的缓存。
+含热入口的程序使用 offset-map ABI v2，并要求配套 Runtime。
 直接恢复、probe 和离开过渡区的跳转由目录外组件负责。
 """
 
@@ -22,7 +22,7 @@ from pathlib import Path
 # The public scripts also run directly from the bundled source tree.
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from riscv.extensions.rvv.translation.emitter import ProgramEmitter
+from riscv.extensions.rvv.backends.rvv1024_transition.emitter import TransitionProgramEmitter
 from riscv.extensions.rvv.runtime.access import StateAccessEmitter
 from riscv.extensions.rvv.translation.pipeline import EmissionOptions, TranslationPipeline
 from riscv.extensions.rvv.runtime.contract import RVV256_TO_RVV1024
@@ -47,15 +47,15 @@ SOURCE_VLENB = RVV256_TO_RVV1024_GEOMETRY.source_vlenb
 TARGET_VLENB = RVV256_TO_RVV1024_GEOMETRY.target_vlenb
 
 
-def _make_emitter(*, state_base_mode: str = "initial-exec") -> ProgramEmitter:
+def _make_emitter(*, state_base_mode: str = "initial-exec") -> TransitionProgramEmitter:
     """构造 256→1024 过渡发射器，并固定紧凑源状态 ABI。
 
-    ``ProgramEmitter`` 的宽度参数传入源端 32B，避免任何保留的标量 CSR 路径泄漏
+    ``TransitionProgramEmitter`` 的宽度参数传入源端 32B，避免任何保留的标量 CSR 路径泄漏
     目标 RVV1024 的 128B。状态缓冲区总尺寸仍由固定 0x1040 布局决定；
     profile=2 只用于反向地址映射，不能与 1024→256 路径混用。
     """
 
-    return ProgramEmitter(
+    return TransitionProgramEmitter(
         vlenb=SOURCE_VLENB,
         state_base_mode=state_base_mode,
         state_symbol=RVV256_TO_RVV1024.state_symbol,
