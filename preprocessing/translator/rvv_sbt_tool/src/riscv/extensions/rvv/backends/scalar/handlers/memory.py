@@ -23,6 +23,7 @@ from typing import List
 
 from riscv.extensions.rvv.analysis.config import StateTracker
 from riscv.extensions.rvv.backends.scalar.support import (
+    _emit_copy_loop,
     _emit_element_shift,
     _emit_forward_loop,
     _parse_vector_register_number,
@@ -164,6 +165,62 @@ def _parse_memory_operands(
     if not rs2:
         raise ValueError(f"无法解析 stride operand: {insn.opcode} {insn.op_str}")
     return rs1, rs2
+
+
+def _build_whole_register_memory_lines(context) -> list[str]:
+    """Copy one full source register with scalar accesses matching base alignment."""
+    insn = context.instruction
+    guest_base, _ = _parse_memory_operands(insn, expect_stride=False)
+    layout = context.layout
+    total_bytes = layout.vreg_size
+    is_store = insn.opcode == "vs1r.v"
+    temps = context.temp_register_allocator
+    slot, value, guest, remaining = (temps.alloc_gpr() for _ in range(4))
+    narrow = context.new_label("whole_reg_narrow")
+    bytewise, done = f"{narrow}_byte", f"{narrow}_done"
+    lines = StateAccessEmitter.emit_address(slot, "t6", layout.get_offset(insn.operands[0])).splitlines()
+    lines.extend([
+        f"    andi    {value}, {guest_base}, 7",
+        f"    bnez    {value}, {narrow}",
+    ])
+    src, dst = (slot, guest_base) if is_store else (guest_base, slot)
+    for offset in range(0, total_bytes, 8):
+        lines.extend([f"    ld      {value}, {offset}({src})", f"    sd      {value}, {offset}({dst})"])
+    lines.extend([
+        f"    j       {done}",
+        f"{narrow}:",
+        f"    mv      {guest}, {guest_base}",
+        f"    andi    {value}, {guest}, 3",
+        f"    bnez    {value}, {bytewise}",
+        f"    li      {remaining}, {total_bytes // 4}",
+    ])
+    src, dst = (slot, guest) if is_store else (guest, slot)
+    lines.extend(_emit_copy_loop(context, remaining, src, dst, value, 4))
+    lines.extend([f"    j       {done}", f"{bytewise}:", f"    li      {remaining}, {total_bytes}"])
+    lines.extend(_emit_copy_loop(context, remaining, src, dst, value, 1))
+    lines.append(f"{done}:")
+    return lines
+
+
+def _build_vlm_v_lines(context) -> list[str]:
+    """Load ceil(VL/8) packed mask bytes without changing the source VL."""
+    insn = context.instruction
+    base, _ = _parse_memory_operands(insn, expect_stride=False)
+    temps = context.temp_register_allocator
+    remaining, src, dst, value = (temps.alloc_gpr() for _ in range(4))
+    done = context.new_label("vlm_v_done")
+    lines: list[str] = []
+    _emit_load_vl_from_csr(lines, vl_reg=remaining, addr_reg=remaining)
+    lines.extend([
+        f"    addi    {remaining}, {remaining}, 7",
+        f"    srli    {remaining}, {remaining}, 3",
+        f"    beqz    {remaining}, {done}",
+        f"    mv      {src}, {base}",
+    ])
+    lines.extend(StateAccessEmitter.emit_address(dst, "t6", context.layout.get_offset(insn.operands[0])).splitlines())
+    lines.extend(_emit_copy_loop(context, remaining, src, dst, value, 1))
+    lines.append(f"{done}:")
+    return lines
 
 
 

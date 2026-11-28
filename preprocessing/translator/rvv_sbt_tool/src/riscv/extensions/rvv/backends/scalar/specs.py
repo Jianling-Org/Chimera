@@ -42,15 +42,18 @@ class ScalarLowerer:
         builder = raw_builder
         try:
             # These builders keep memory writes inside validated vector slots.
-            # Keep clearing for guest memory accesses and other builders whose
-            # CSR preservation is not established here.
+            # Guest stores can affect the CSR block and must clear vstart.
             preserves_zero = builder in (
                 arithmetic._build_integer_lines,
                 arithmetic._build_vmseq_vi_lines,
                 arithmetic._build_float_elementwise_lines,
                 arithmetic._build_float_conversion_lines,
                 arithmetic._build_whole_register_move_lines,
-            )
+                arithmetic._build_vfmv_s_f_lines,
+                arithmetic._build_vslideup_vi_lines,
+                memory._build_whole_register_memory_lines,
+                memory._build_vlm_v_lines,
+            ) and plan.spec.category != "memory-store"
             postprocessor = partial(apply_vstart_policy, preserves_zero_vstart=preserves_zero)
             return lower_assembly_builder(context, plan, builder, postprocessor=postprocessor)
         except InstructionValidationError:
@@ -246,11 +249,13 @@ def build_scalar_registry() -> HandlerRegistry:
         ("vfmsac.vf", "vd, rs1, vs2", ("vd", "fp-rs1", "vs2"), 3, arithmetic._build_vfmsac_vf_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfnmsac.vf", "vd, rs1, vs2", ("vd", "fp-rs1", "vs2"), 3, arithmetic._build_vfnmsac_vf_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfmacc.vv", "vd, vs1, vs2", ("vd", "vs1", "vs2"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
+        ("vfmadd.vv", "vd, vs1, vs2", ("vd", "vs1", "vs2"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfwmacc.vv", "wide vd, narrow vs1, narrow vs2", ("wide-vd", "narrow-vs1", "narrow-vs2"), 3, arithmetic._build_vfwmacc_vv_lines, frozenset({32}), True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vadd.vv", "vd, vs2, vs1", ("vd", "vs2", "vs1"), 3, arithmetic._build_vadd_vv_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
         ("vadd.vi", "vd, vs2, simm5", ("vd", "vs2", "simm5"), 3, arithmetic._build_integer_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
         ("vadd.vx", "vd, vs2, rs1", ("vd", "vs2", "rs1"), 3, arithmetic._build_vadd_vx_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
         ("vfmv.v.f", "vd, fp-rs1", ("vd", "fp-rs1"), 2, arithmetic._build_vfmv_v_f_lines, _FLOAT_SEWS, False, False, MaskPolicy.FORBIDDEN, "floating-point", "not-applicable"),
+        ("vfmv.s.f", "vd, fp-rs1", ("vd", "fp-rs1"), 2, arithmetic._build_vfmv_s_f_lines, _FLOAT_SEWS, False, False, MaskPolicy.FORBIDDEN, "floating-point", "not-applicable"),
         ("vfmv.f.s", "fp-rd, vs2", ("fp-rd", "vs2"), 2, arithmetic._build_vfmv_f_s_lines, _FLOAT_SEWS, False, False, MaskPolicy.FORBIDDEN, "floating-point", "not-applicable"),
         ("vmv1r.v", "raw vd, raw vs2", ("raw-vd", "raw-vs2"), 2, arithmetic._build_whole_register_move_lines, frozenset(), False, True, MaskPolicy.FORBIDDEN, "bit-preserving", "not-applicable"),
         ("vmv2r.v", "raw vd, raw vs2", ("raw-vd", "raw-vs2"), 2, arithmetic._build_whole_register_move_lines, frozenset(), False, True, MaskPolicy.FORBIDDEN, "bit-preserving", "not-applicable"),
@@ -261,9 +266,13 @@ def build_scalar_registry() -> HandlerRegistry:
         ("vfredosum.vs", "vd(m1), vs2(LMUL), vs1(m1)", ("vd-m1", "vs2-lmul", "vs1-m1"), 3, arithmetic._build_vfredosum_vs_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfredusum.vs", "vd(m1), vs2(LMUL), vs1(m1)", ("vd-m1", "vs2-lmul", "vs1-m1"), 3, arithmetic._build_vfredusum_vs_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vcompress.vm", "vd, vs2, vs1(mask)", ("vd", "vs2", "vs1-mask"), 3, arithmetic._build_vcompress_vm_lines, _ALL_SEWS, False, False, MaskPolicy.FORBIDDEN, "bit-preserving", "not-applicable"),
+        ("vslideup.vi", "vd, vs2, uimm5", ("vd", "vs2", "uimm5"), 3, arithmetic._build_vslideup_vi_lines, _ALL_SEWS, True, False, MaskPolicy.V0_ONLY, "bit-preserving", "not-applicable"),
         ("vid.v", "vd", ("vd",), 1, arithmetic._build_vid_v_lines, _ALL_SEWS, False, False, MaskPolicy.FORBIDDEN, "unsigned-index", "exact-integer"),
         ("vfncvt.f.xu.w", "narrow vd, wide unsigned vs2", ("narrow-vd", "wide-unsigned-vs2"), 2, arithmetic._build_vfncvt_f_xu_w_lines, frozenset({32}), False, False, MaskPolicy.V0_ONLY, "unsigned-integer-to-floating-point", "architectural-frm"),
         ("vfmul.vf", "vd, vs2, fp-rs1", ("vd", "vs2", "fp-rs1"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
+        ("vfmul.vv", "vd, vs2, vs1", ("vd", "vs2", "vs1"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
+        ("vfadd.vv", "vd, vs2, vs1", ("vd", "vs2", "vs1"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
+        ("vfneg.v", "vd, vs2", ("vd", "vs2"), 2, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "sign-injection", "not-applicable"),
         ("vand.vi", "vd, vs2, simm5", ("vd", "vs2", "simm5"), 3, arithmetic._build_integer_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "bit-preserving", "exact-integer"),
         ("vor.vv", "vd, vs2, vs1", ("vd", "vs2", "vs1"), 3, arithmetic._build_integer_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "bit-preserving", "exact-integer"),
         ("vsll.vi", "vd, vs2, uimm5", ("vd", "vs2", "uimm5"), 3, arithmetic._build_integer_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "logical-shift", "exact-integer"),
@@ -335,6 +344,27 @@ def build_scalar_registry() -> HandlerRegistry:
             rounding_policy="not-applicable",
             state_writes=("vreg",) if category == "memory-load" else (),
         )
+
+    for opcode, operand, category, reads, writes in (
+        ("vl1re32.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
+        ("vl1re64.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
+        ("vs1r.v", "vs3", "memory-store", ("vreg", "vlenb"), ("memory",)),
+    ):
+        _register(
+            registry, opcode=opcode, category=category, form=f"{operand}, (rs1)",
+            operand_order=(operand, "base"), min_operands=2,
+            builder=memory._build_whole_register_memory_lines,
+            mask_policy=MaskPolicy.FORBIDDEN, sews=frozenset(), vtype_independent=True,
+            signedness="bit-preserving", rounding_policy="not-applicable",
+            state_reads=reads, state_writes=writes,
+        )
+    _register(
+        registry, opcode="vlm.v", category="memory-load", form="vd-mask, (rs1)",
+        operand_order=("vd-mask", "base"), min_operands=2,
+        builder=memory._build_vlm_v_lines, mask_policy=MaskPolicy.FORBIDDEN,
+        signedness="mask-bits", rounding_policy="not-applicable",
+        state_reads=("vl", "vtype", "memory"),
+    )
 
     for eew in (32, 64):
         for prefix, fields in (("vlseg", 2), ("vlsseg", 2), ("vlseg", 4), ("vlseg", 8)):

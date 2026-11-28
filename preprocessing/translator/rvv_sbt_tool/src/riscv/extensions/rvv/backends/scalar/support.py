@@ -54,12 +54,14 @@ def _emit_forward_loop(
     steps: tuple[tuple[str, int | str], ...],
     *,
     mask_offset: int | None = None,
+    mask_start: int = 0,
     scratch: str | None = None,
 ) -> list[str]:
     """Emit a forward loop entered with nonzero VL and initialized pointers.
 
     Integer steps are power-of-two byte widths. A register step is a byte
-    stride. Pointers in steps advance even for inactive elements.
+    stride. Pointers in steps advance even for inactive elements. The
+    initial mask bit can be within the first 64-bit word.
     """
     prefix = context.instruction.opcode.replace(".", "_")
     loop = context.new_label(prefix)
@@ -78,16 +80,26 @@ def _emit_forward_loop(
     mask_address, mask_bits, lanes = (temps.alloc_gpr() for _ in range(3))
     if scratch is None:
         scratch = temps.alloc_gpr()
-    chunk, load, next_chunk = (f"{loop}_{suffix}" for suffix in ("chunk", "load", "next"))
+    chunk, limit, loaded, next_chunk = (
+        f"{loop}_{suffix}" for suffix in ("chunk", "limit", "loaded", "next")
+    )
     skip = context.new_label(f"{prefix}_mask_skip")
     lines = StateAccessEmitter.emit_address(mask_address, "t6", mask_offset).splitlines()
+    if mask_start:
+        lines.extend([
+            f"    ld      {mask_bits}, 0({mask_address})",
+            f"    srli    {mask_bits}, {mask_bits}, {mask_start}",
+            f"    li      {lanes}, {64 - mask_start}",
+            f"    j       {limit}",
+        ])
     lines.extend([
         f"{chunk}:",
-        f"    li      {lanes}, 64",
-        f"    bgeu    {remaining}, {lanes}, {load}",
-        f"    mv      {lanes}, {remaining}",
-        f"{load}:",
         f"    ld      {mask_bits}, 0({mask_address})",
+        f"    li      {lanes}, 64",
+        f"{limit}:",
+        f"    bgeu    {remaining}, {lanes}, {loaded}",
+        f"    mv      {lanes}, {remaining}",
+        f"{loaded}:",
         f"    addi    {mask_address}, {mask_address}, 8",
         f"    sub     {remaining}, {remaining}, {lanes}",
         f"    bnez    {mask_bits}, {loop}",
@@ -115,6 +127,49 @@ def _emit_forward_loop(
         f"{next_chunk}:",
         f"    bnez    {remaining}, {chunk}",
     ])
+    return lines
+
+
+def _emit_copy_loop(
+    context,
+    remaining: str,
+    src: str,
+    dst: str,
+    value: str,
+    size: int,
+    *,
+    pack_words: bool = False,
+    mask_offset: int | None = None,
+    mask_start: int = 0,
+) -> list[str]:
+    """Copy nonzero element counts. Word packing requires aligned, unmasked streams."""
+    load, store = {1: ("lbu", "sb"), 2: ("lhu", "sh"), 4: ("lw", "sw"), 8: ("ld", "sd")}[size]
+    lines = []
+    if pack_words:
+        lanes = 8 // size
+        loop = context.new_label("copy_word")
+        tail, done = f"{loop}_tail", f"{loop}_done"
+        lines.extend([
+            f"    addi    {remaining}, {remaining}, {-lanes}",
+            f"    bltz    {remaining}, {tail}",
+            f"{loop}:",
+            f"    ld      {value}, 0({src})",
+            f"    sd      {value}, 0({dst})",
+            f"    addi    {src}, {src}, 8",
+            f"    addi    {dst}, {dst}, 8",
+            f"    addi    {remaining}, {remaining}, {-lanes}",
+            f"    bgez    {remaining}, {loop}",
+            f"{tail}:",
+            f"    andi    {remaining}, {remaining}, {lanes - 1}",
+            f"    beqz    {remaining}, {done}",
+        ])
+    lines.extend(_emit_forward_loop(
+        context, remaining,
+        [f"    {load:<7} {value}, 0({src})", f"    {store:<7} {value}, 0({dst})"],
+        ((src, size), (dst, size)), mask_offset=mask_offset, mask_start=mask_start, scratch=value,
+    ))
+    if pack_words:
+        lines.append(f"{done}:")
     return lines
 
 

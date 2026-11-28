@@ -22,6 +22,7 @@ from riscv.frontend.literals import parse_integer_literal
 from riscv.registers import normalize_fpr_name
 
 from riscv.extensions.rvv.backends.scalar.support import (
+    _emit_copy_loop,
     _emit_element_shift,
     _emit_forward_loop,
     _parse_vector_register_number,
@@ -69,6 +70,7 @@ def _get_float_instr(suffix: str, sew: int) -> str:
             'sub': 'fsub.s',
             'div': 'fdiv.s',
             'sqrt': 'fsqrt.s',
+            'sgnjn': 'fsgnjn.s',
         }
     else:  # sew == 64
         instr_map = {
@@ -82,6 +84,7 @@ def _get_float_instr(suffix: str, sew: int) -> str:
             'sub': 'fsub.d',
             'div': 'fdiv.d',
             'sqrt': 'fsqrt.d',
+            'sgnjn': 'fsgnjn.d',
         }
     return instr_map[suffix]
 
@@ -117,9 +120,13 @@ def _emit_float_lane_loop(
 
     # Unroll four consecutive lanes without changing their FP operation order.
     loop = context.new_label(context.instruction.opcode.replace(".", "_"))
-    tail, tail_loop, end = (f"{loop}_{suffix}" for suffix in ("tail", "tail_loop", "end"))
+    single, tail, tail_loop, end = (
+        f"{loop}_{suffix}" for suffix in ("single", "tail", "tail_loop", "end")
+    )
     lines = [
-        f"    addi    {remaining}, {remaining}, {-unroll}",
+        f"    addi    {remaining}, {remaining}, -1",
+        f"    beqz    {remaining}, {single}",
+        f"    addi    {remaining}, {remaining}, {1 - unroll}",
         f"    bltz    {remaining}, {tail}",
         f"{loop}:",
     ]
@@ -136,6 +143,8 @@ def _emit_float_lane_loop(
         f"    addi    {pointer}, {pointer}, {size}",
         f"    addi    {remaining}, {remaining}, -1",
         f"    bnez    {remaining}, {tail_loop}",
+        f"    j       {end}",
+        f"{single}:", *emit_lane(0),
         f"{end}:",
     ])
     return lines
@@ -579,52 +588,66 @@ def _build_vadd_vv_lines(context) -> list[str]:
 
 
 # ============================================================================
-# vfmacc.vv / vfmul.vf 指令翻译
+# Floating-point elementwise operations
 # ============================================================================
 
+# Indices select inputs in scalar instruction order, including the old vd
+# as the addend of vfmacc or the second multiplicand of vfmadd.
+_FLOAT_ELEMENTWISE = {
+    "vfmul.vf": ("mul", (1, 2)),
+    "vfmul.vv": ("mul", (1, 2)),
+    "vfadd.vv": ("add", (1, 2)),
+    "vfneg.v": ("sgnjn", (1, 1)),
+    "vfmacc.vv": ("madd", (1, 2, 0)),
+    "vfmadd.vv": ("madd", (1, 0, 2)),
+}
+
+
 def _build_float_elementwise_lines(context) -> list[str]:
-    """Lower floating multiply and vector multiply-accumulate with advancing pointers."""
+    """Lower floating-point lanes through one advancing simulated-state pointer."""
     insn, state, layout = context.instruction, context.state, context.layout
-    vd, vs1, operand = insn.operands[:3]
-    accumulate = insn.opcode == "vfmacc.vv"
-    sources = [vs1, operand] if accumulate else [vs1]
-    _validate_vector_groups(context, state.sew, [(reg, state.sew) for reg in sources])
-    load = _get_float_instr('load', state.sew)
-    store = _get_float_instr('store', state.sew)
-    size = state.sew // 8
+    vd = insn.operands[0]
+    operation, indices = _FLOAT_ELEMENTWISE[insn.opcode]
+    operands = tuple(insn.operands[index] for index in indices)
+    scalar = None
+    sources = operands
+    if insn.opcode == "vfmul.vf":
+        sources = operands[:-1]
+        scalar = normalize_fpr_name(operands[-1])
+        if scalar is None:
+            raise ValueError(f"Expected a floating-point register, got {operands[-1]}")
+
+    offsets = {reg: layout.get_offset(reg) for reg in (vd, *sources)}
+    start = min(offsets.values())
+    # Register slots are 128-byte aligned, leaving room for the unrolled lanes.
+    base = 2048 if max(offsets.values()) - start > 2047 else start
+    load = _get_float_instr("load", state.sew)
+    store = _get_float_instr("store", state.sew)
+    opcode = _get_float_instr(operation, state.sew)
     temps = context.temp_register_allocator
-    vl, dst, offset = (temps.alloc_gpr() for _ in range(3))
-    pointers = [temps.alloc_gpr() for _ in sources]
-    value = temps.alloc_fpr()
-    if accumulate:
-        rhs, accum = (temps.alloc_fpr() for _ in range(2))
-    masked = uses_explicit_v0_mask(insn)
-    if masked:
-        mask_shift = temps.alloc_gpr()
-    loop = context.new_label(insn.opcode.replace('.', '_'))
-    lines = [f"    # {insn.opcode} {insn.op_str}"]
-    _emit_load_vl_from_csr(lines, vl, dst)
-    lines.extend((f"    beqz    {vl}, {loop}_end", f"    mv      {offset}, {vl}"))
-    _emit_element_shift(lines, size, shift_reg=offset)
-    for pointer, register in [(dst, vd), *zip(pointers, sources)]:
-        lines.extend((f"    li      {pointer}, {layout.get_offset(register)}",
-                      f"    add     {pointer}, t6, {pointer}",
-                      f"    add     {pointer}, {pointer}, {offset}"))
-    lines.extend((f"{loop}:", f"    addi    {vl}, {vl}, -1"))
-    for pointer in (dst, *pointers):
-        lines.append(f"    addi    {pointer}, {pointer}, {-size}")
-    skip = (_maybe_emit_mask_skip_guard(lines, insn, context.new_label, vl, offset, mask_shift,
-                                       "float_mask_skip") if masked else None)
-    lines.append(f"    {load:<7} {value}, 0({pointers[0]})")
-    if accumulate:
-        lines.extend((f"    {load:<7} {rhs}, 0({pointers[1]})", f"    {load:<7} {accum}, 0({dst})",
-                      f"    {_get_float_instr('madd', state.sew):<7} {accum}, {rhs}, {value}, {accum}"))
-    else:
-        lines.append(f"    {_get_float_instr('mul', state.sew):<7} {value}, {value}, {operand}")
-    lines.append(f"    {store:<7} {accum if accumulate else value}, 0({dst})")
-    if skip:
-        lines.append(f"{skip}:")
-    lines.extend((f"    bnez    {vl}, {loop}", f"{loop}_end:"))
+    remaining, pointer = temps.alloc_gpr(), temps.alloc_gpr()
+    values = {reg: temps.alloc_fpr() for reg in dict.fromkeys(sources)}
+    result = values.get(vd, values[sources[0]])
+    args = [values[reg] for reg in sources]
+    if scalar is not None:
+        args.append(scalar)
+    fp_operands = ", ".join(args)
+
+    def emit_lane(offset: int) -> list[str]:
+        return [
+            *(f"    {load:<7} {value}, {offsets[reg] - base + offset}({pointer})"
+              for reg, value in values.items()),
+            f"    {opcode:<7} {result}, {fp_operands}",
+            f"    {store:<7} {result}, {offsets[vd] - base + offset}({pointer})",
+        ]
+
+    done = context.new_label(f"{insn.opcode.replace('.', '_')}_done")
+    lines = [f"    # {insn.op_str}"]
+    _emit_load_vl_from_csr(lines, remaining, remaining)
+    lines.append(f"    beqz    {remaining}, {done}")
+    lines.extend(StateAccessEmitter.emit_address(pointer, "t6", base).splitlines())
+    lines.extend(_emit_float_lane_loop(context, remaining, pointer, state.sew // 8, emit_lane))
+    lines.append(f"{done}:")
     return lines
 
 
@@ -946,8 +969,32 @@ def _build_vfmv_v_f_lines(context) -> list[str]:
 
 
 # ============================================================================
-# vfmv.f.s 指令翻译 (vector-to-scalar float move, element 0 only)
+# Scalar/vector floating-point moves of element zero
 # ============================================================================
+
+def _build_vfmv_s_f_lines(context) -> list[str]:
+    """Copy the scalar FP operand to element zero when VL is nonzero."""
+    vd, rs1 = context.instruction.operands
+    scalar = normalize_fpr_name(rs1)
+    if scalar is None:
+        raise ValueError(f"Expected a floating-point register, got {rs1}")
+
+    sew = context.state.sew
+    temps = context.temp_register_allocator
+    addr = temps.alloc_gpr()
+    done = context.new_label("vfmv_s_f_done")
+    lines: list[str] = []
+    _emit_load_vl_from_csr(lines, addr, addr)
+    lines.append(f"    beqz    {addr}, {done}")
+    lines.extend(StateAccessEmitter.emit_address(addr, "t6", context.layout.get_offset(vd)).splitlines())
+    value = scalar
+    if sew == 32:
+        # fsw alone would transfer the low bits of an invalid NaN box.
+        value = temps.alloc_fpr()
+        lines.append(f"    fsgnj.s {value}, {scalar}, {scalar}")
+    lines.extend([f"    {_get_float_instr('store', sew):<7} {value}, 0({addr})", f"{done}:"])
+    return lines
+
 
 def _build_vfmv_f_s_lines(context) -> list[str]:
     """
@@ -1646,6 +1693,34 @@ def _integer_immediate(operand: str, *, unsigned: bool = False) -> int:
     if not low <= value <= high:
         raise ValueError(f"Immediate must be in [{low}, {high}]: {operand}")
     return value
+
+
+def _build_vslideup_vi_lines(context) -> list[str]:
+    insn = context.instruction
+    vd, vs2, immediate = insn.operands[:3]
+    offset = _integer_immediate(immediate, unsigned=True)
+    size = context.state.sew // 8
+    byte_offset = offset * size
+    masked = uses_explicit_v0_mask(insn)
+    temps = context.temp_register_allocator
+    remaining, src, dst, value = (temps.alloc_gpr() for _ in range(4))
+    done = context.new_label("vslideup_vi_done")
+    lines: list[str] = []
+    _emit_load_vl_from_csr(lines, remaining, remaining)
+    if offset:
+        lines.append(f"    addi    {remaining}, {remaining}, {-offset}")
+    lines.append(f"    blez    {remaining}, {done}")
+    lines.extend(StateAccessEmitter.emit_address(src, "t6", context.layout.get_offset(vs2)).splitlines())
+    dst_offset = context.layout.get_offset(vd) + byte_offset
+    lines.extend(StateAccessEmitter.emit_address(dst, "t6", dst_offset).splitlines())
+    lines.extend(_emit_copy_loop(
+        context, remaining, src, dst, value, size,
+        pack_words=not masked and size < 8 and byte_offset % 8 == 0,
+        mask_offset=context.layout.get_offset("v0") if masked else None,
+        mask_start=offset,
+    ))
+    lines.append(f"{done}:")
+    return lines
 
 
 def _build_integer_lines(context) -> list[str]:

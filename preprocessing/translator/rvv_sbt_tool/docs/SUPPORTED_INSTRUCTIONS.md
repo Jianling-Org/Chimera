@@ -13,7 +13,7 @@ python3 tools/generate_support_docs.py --check
 
 | 后端/profile | 注册数 | fallback | 说明 |
 |---|---:|---|---|
-| 标量 RV64 | 72 | 抛出异常，CLI 失败 | `rvv_sbt.py` |
+| 标量 RV64 | 82 | 抛出异常，CLI 失败 | `rvv_sbt.py` |
 | RVV256 宽 profile | 199 | 诊断 + `ebreak` | `rvv_sbt_rvv.py` 默认 |
 | RVV256 保守 profile | 199 | 诊断 + `ebreak` | `rvv_sbt_rvv.py --conservative` |
 | RVV256→RVV1024 过渡 | 205 | 诊断 + `ebreak` | `rvv_sbt_rvv1024.py` |
@@ -22,9 +22,9 @@ python3 tools/generate_support_docs.py --check
 
 在 RV64 上执行；未注册 opcode 通过公共 `UnsupportedInstructionError` 失败。分段加载按 EEW/SEW 计算 EMUL，并要求 NFIELDS × EMUL ≤ 8。`vcompress.vm` 的第三个操作数指定掩码寄存器。
 
-注册总数：**72**。分类计数：arithmetic=34, config=3, csr=13, memory-load=14, memory-store=8。
+注册总数：**82**。分类计数：arithmetic=40, config=3, csr=13, memory-load=17, memory-store=9。
 
-### `arithmetic`（34）
+### `arithmetic`（40）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
@@ -33,14 +33,19 @@ python3 tools/generate_support_docs.py --check
 | `vadd.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
 | `vand.vi` | `vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
 | `vcompress.vm` | `vd, vs2, vs1(mask)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vfadd.vv` | `vd, vs2, vs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
 | `vfcvt.f.x.v` | `vd, signed vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-integer-to-floating-point` | `architectural-frm` |
 | `vfmacc.vf` | `vd, rs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
 | `vfmacc.vv` | `vd, vs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmadd.vv` | `vd, vs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
 | `vfmsac.vf` | `vd, rs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
 | `vfmul.vf` | `vd, vs2, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmul.vv` | `vd, vs2, vs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
 | `vfmv.f.s` | `fp-rd, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
+| `vfmv.s.f` | `vd, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
 | `vfmv.v.f` | `vd, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
 | `vfncvt.f.xu.w` | `narrow vd, wide unsigned vs2` | e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `unsigned-integer-to-floating-point` | `architectural-frm` |
+| `vfneg.v` | `vd, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `sign-injection` | `not-applicable` |
 | `vfnmsac.vf` | `vd, rs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
 | `vfredosum.vs` | `vd(m1), vs2(LMUL), vs1(m1)` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
 | `vfredusum.vs` | `vd(m1), vs2(LMUL), vs1(m1)` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
@@ -56,6 +61,7 @@ python3 tools/generate_support_docs.py --check
 | `vmv2r.v` | `raw vd, raw vs2` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vmv4r.v` | `raw vd, raw vs2` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vor.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vslideup.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vsll.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `logical-shift` | `exact-integer` |
 | `vsrl.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `logical-shift` | `exact-integer` |
 | `vsrl.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `logical-shift` | `exact-integer` |
@@ -89,14 +95,17 @@ python3 tools/generate_support_docs.py --check
 | `csrw` | `vector-csr, rs1` | 指令内决定/不依赖 | 指令内决定/不依赖 | `forbidden` | `not-applicable` | `not-applicable` | 否 | 是 | `scalar-sequence` | `raw-csr-value` | `not-applicable` |
 | `csrwi` | `vector-csr, zimm` | 指令内决定/不依赖 | 指令内决定/不依赖 | `forbidden` | `not-applicable` | `not-applicable` | 否 | 是 | `scalar-sequence` | `raw-csr-value` | `not-applicable` |
 
-### `memory-load`（14）
+### `memory-load`（17）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
+| `vl1re32.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vl1re64.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vle16.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
 | `vle32.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
 | `vle64.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
 | `vle8.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vlm.v` | `vd-mask, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
 | `vlse32.v` | `vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
 | `vlse64.v` | `vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
 | `vlseg2e32.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
@@ -108,10 +117,11 @@ python3 tools/generate_support_docs.py --check
 | `vlsseg2e32.v` | `tuple vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
 | `vlsseg2e64.v` | `tuple vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
 
-### `memory-store`（8）
+### `memory-store`（9）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
+| `vs1r.v` | `vs3, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `not-applicable` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vse32.v` | `vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
 | `vse64.v` | `vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
 | `vsse32.v` | `vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |

@@ -29,6 +29,19 @@ from test_memory_review_regressions import _execute, _native, _translate, memory
     ("vlseg8e32.v v25, (a0)", 32, 1),
     ("vlseg8e32.v v8, (a0)", 64, 0.125),
     ("vlseg8e64.v v0, (a0), v0.t", 64, 1),
+    ("vfmv.s.f v8, a0", 32, 1),
+    ("vfmv.s.f v8, ft0, v0.t", 32, 1),
+    ("vfmul.vv v8, v16, v25", 32, 2),
+    ("vfadd.vv v0, v16, v24, v0.t", 64, 1),
+    ("vfmadd.vv v8, ft0, v16", 32, 1),
+    ("vfneg.v v8, v16", 16, 1),
+    ("vslideup.vi v8, v8, 0", 32, 1),
+    ("vslideup.vi v8, v16, -1", 8, 1),
+    ("vslideup.vi v8, v16, 32", 32, 1),
+    ("vs1r.v v8, 1(t6)", 32, 1),
+    ("vl1re32.v v8, (t6), v0.t", 32, 1),
+    ("vl1re64.v a0, (t6)", 64, 1),
+    ("vlm.v v8, (t6), v0.t", 32, 1),
 ])
 def test_scalar_new_opcodes_reject_reserved_forms(source, sew, lmul):
     with pytest.raises(UnsupportedInstructionError):
@@ -72,6 +85,42 @@ _CASES.extend(
     for masked in (False, True)
 )
 
+_FLOAT_ELEMENTWISE = {
+    "vfmul.vf", "vfmul.vv", "vfadd.vv", "vfmacc.vv", "vfmadd.vv", "vfneg.v",
+}
+_NEW_ARITHMETIC = [
+    (f"{opcode} v8, v16, v24" + (", v0.t" if masked else ""), sew, lmul)
+    for opcode in ("vfmul.vv", "vfadd.vv", "vfmadd.vv")
+    for sew in (32, 64)
+    for lmul in (1, 2, 4, 8)
+    for masked in (False, True)
+]
+_NEW_ARITHMETIC.extend(
+    (f"vslideup.vi v8, v16, {offset}" + (", v0.t" if masked else ""), sew, 8)
+    for sew in (8, 16, 32, 64)
+    for offset in (0, 1, 4, 31)
+    for masked in (False, True)
+)
+_NEW_ARITHMETIC.extend([
+    ("vfmv.s.f v31, f0", 32, 8), ("vfmv.s.f v31, f0", 64, 8),
+    ("vfmul.vv v31, v31, v0", 32, 1),
+    ("vfmadd.vv v8, v8, v16, v0.t", 32, 8),
+    ("vfmadd.vv v8, v16, v8", 64, 8),
+    ("vfneg.v v31, v0", 32, 1), ("vfneg.v v8, v8, v0.t", 64, 8),
+    ("vfmul.vf v31, v16, f0, v0.t", 32, 1),
+    ("vfmacc.vv v8, v16, v24, v0.t", 64, 4),
+])
+_NEW_MEMORY = [
+    ("vs1r.v v31, 0(t6)", 8, 8, 64),
+    ("vs1r.v v31, 0(t6)", 32, 4, 68),
+    ("vs1r.v v8, (t6)", 64, 1, 65),
+    ("vl1re32.v v31, 0(t6)", 64, 4, 68),
+    ("vl1re32.v v7, (t6)", 8, 8, 64),
+    ("vl1re64.v v31, 0(t6)", 32, 8, 64),
+    ("vlm.v v0, 0(t6)", 8, 8, 65),
+    ("vlm.v v31, (t6)", 64, 8, 64),
+]
+
 
 def _register_offset(name):
     return _GUARD + int(name[1:]) * VREG_SIZE
@@ -109,6 +158,19 @@ def _input_state(insn, sew, vl, vlmax, vtype, mask):
                                  values[lane % len(values)])
             seed = (infinity | 1) if mask == _MASKS[0] else 0
             struct.pack_into(pack, state, _register_offset(vs1), seed)
+    elif insn.opcode in _FLOAT_ELEMENTWISE:
+        size = sew // 8
+        one, infinity = (
+            (0x3F800000, 0x7F800000) if sew == 32 else (0x3FF0000000000000, 0x7FF0000000000000)
+        )
+        sign = 1 << (sew - 1)
+        values = (one - 2, one + 1, sign | one, 0, sign, 1, infinity, infinity | 1)
+        registers = dict.fromkeys(reg for reg in operands if reg.startswith("v") and reg[1:].isdigit())
+        for index, reg in enumerate(registers):
+            for lane in range(vlmax):
+                struct.pack_into("<I" if size == 4 else "<Q", state,
+                                 _register_offset(reg) + lane * size,
+                                 values[(index + lane) % len(values)])
 
     if mask is not None:
         selector = operands[2] if insn.opcode == "vcompress.vm" else "v0"
@@ -122,6 +184,7 @@ _MAIN = r"""
 uint8_t fixture[@SIZE@] __attribute__((aligned(128)));
 uint8_t memory[1152] __attribute__((aligned(128)));
 static uint8_t expected[sizeof(fixture)];
+static uint8_t expected_memory[sizeof(memory)];
 __asm__(".globl simulated_cpu_state\n.set simulated_cpu_state, fixture + 64\n");
 extern const uint8_t inputs[];
 @PROBES@
@@ -133,11 +196,12 @@ static void number(unsigned n) { if (n >= 10) number(n / 10); put('0' + n % 10);
 static int fail(char kind, unsigned row, unsigned detail) {
     put(kind); number(row); put(' '); number(detail); return 1;
 }
+static uint8_t memory_value(unsigned i) { return (i * 17 + (i >> 7) * 31) & 255; }
 int main(void) {
-    for (unsigned i = 0; i < sizeof(memory); i++) memory[i] = (i * 17 + (i >> 7) * 31) & 255;
     for (unsigned c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
         const uint8_t *input = inputs + c * sizeof(fixture);
         unsigned flags, native_flags;
+        for (unsigned i = 0; i < sizeof(memory); i++) memory[i] = memory_value(i);
         for (unsigned i = 0; i < sizeof(fixture); i++) fixture[i] = input[i];
         __asm__ volatile("csrw fcsr, %0" :: "r"((cases[c].rm << 5) | 8));
         cases[c].native(cases[c].fp);
@@ -146,6 +210,10 @@ int main(void) {
             expected[i] = fixture[i];
             fixture[i] = input[i];
         }
+        for (unsigned i = 0; i < sizeof(memory); i++) {
+            expected_memory[i] = memory[i];
+            memory[i] = memory_value(i);
+        }
         __asm__ volatile("csrw fcsr, %0" :: "r"((cases[c].rm << 5) | 8));
         cases[c].scalar(cases[c].fp);
         __asm__ volatile("csrr %0, fcsr" : "=r"(flags));
@@ -153,7 +221,7 @@ int main(void) {
         for (unsigned i = 0; i < sizeof(fixture); i++)
             if (fixture[i] != expected[i]) return fail('F', c, i);
         for (unsigned i = 0; i < sizeof(memory); i++)
-            if (memory[i] != ((i * 17 + (i >> 7) * 31) & 255)) return fail('M', c, i);
+            if (memory[i] != expected_memory[i]) return fail('M', c, i);
     }
     put('P');
     return 0;
@@ -163,11 +231,12 @@ int main(void) {
 
 def test_scalar_extended_opcodes_match_native_rvv(tmp_path, memory_riscv_tools):
     inputs, probes, body, table, descriptions = bytearray(), [], [], [], []
-    setup = "    la t6,memory+64\n    fmv.d.x ft0,a0\n"
-    check = ("    fmv.x.d t0,ft0\n    bne t0,a0,trap\n"
-             "    la t0,memory+64\n    bne t6,t0,trap\n    ret\n")
-    for n, (source, sew, lmul) in enumerate(_CASES):
+    cases = [(*case, 64) for case in _CASES + _NEW_ARITHMETIC] + _NEW_MEMORY
+    for n, (source, sew, lmul, memory_offset) in enumerate(cases):
         insn = AsmParser().parse_string(source)[0]
+        setup = f"    la t6,memory+{memory_offset}\n    fmv.d.x ft0,a0\n"
+        check = ("    fmv.x.d t0,ft0\n    bne t0,a0,trap\n"
+                 f"    la t0,memory+{memory_offset}\n    bne t6,t0,trap\n    ret\n")
         state = StateTracker(vlenb=VREG_SIZE)
         state.apply_vtype_spec(parse_init_vtype(f"sew={sew},lmul={lmul},tu,mu"))
         vlmax = int(VREG_SIZE * 8 * lmul / sew)
@@ -180,10 +249,13 @@ def test_scalar_extended_opcodes_match_native_rvv(tmp_path, memory_riscv_tools):
         )
         probes.append(f"extern void native_{n}(uint64_t), scalar_{n}(uint64_t);")
         masked = insn.opcode == "vcompress.vm" or source.endswith("v0.t")
-        floating = insn.opcode in {"vfmsac.vf", "vfredosum.vs"}
+        floating = insn.opcode in _FLOAT_ELEMENTWISE or insn.opcode in {"vfmsac.vf", "vfredosum.vs", "vfmv.s.f"}
         masks = _MASKS if masked else (None,)
-        lengths = sorted(length for length in {0, 1, 2, 3, 4, 5, 7, 31, 63, 64, 65, vlmax - 1, vlmax}
-                         if 0 <= length <= vlmax)
+        lengths = {0, 1, 2, 3, 4, 5, 7, 8, 9, 31, 63, 64, 65, vlmax - 1, vlmax}
+        if insn.opcode == "vslideup.vi":
+            offset = int(insn.operands[2])
+            lengths.update((offset - 1, offset, offset + 1))
+        lengths = sorted(length for length in lengths if 0 <= length <= vlmax)
         for vl in lengths:
             for mask in masks:
                 for rm in (range(5) if floating and vl in (3, 5) else (0,)):
