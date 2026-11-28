@@ -6,6 +6,7 @@ from typing import List
 from riscv.frontend.model import RVInstruction
 from riscv.extensions.rvv.instruction import uses_explicit_v0_mask
 from riscv.extensions.rvv.analysis.model import LEGAL_LMULS
+from riscv.extensions.rvv.runtime.access import StateAccessEmitter
 
 
 def _vector_group_bounds(context, register: str, eew: int) -> tuple[int, int]:
@@ -44,6 +45,77 @@ def _validate_vector_groups(context, destination_eew: int, sources) -> None:
         ):
             continue
         raise ValueError(f"Illegal overlapping vector groups: {destination}, {register}")
+
+
+def _emit_forward_loop(
+    context,
+    remaining: str,
+    active: list[str],
+    steps: tuple[tuple[str, int | str], ...],
+    *,
+    mask_offset: int | None = None,
+    scratch: str | None = None,
+) -> list[str]:
+    """Emit a forward loop entered with nonzero VL and initialized pointers.
+
+    Integer steps are power-of-two byte widths. A register step is a byte
+    stride. Pointers in steps advance even for inactive elements.
+    """
+    prefix = context.instruction.opcode.replace(".", "_")
+    loop = context.new_label(prefix)
+    advance = [
+        f"    {'addi' if isinstance(step, int) else 'add':<7} {reg}, {reg}, {step}"
+        for reg, step in steps
+    ]
+    if mask_offset is None:
+        return [
+            f"{loop}:", *active, *advance,
+            f"    addi    {remaining}, {remaining}, -1",
+            f"    bnez    {remaining}, {loop}",
+        ]
+
+    temps = context.temp_register_allocator
+    mask_address, mask_bits, lanes = (temps.alloc_gpr() for _ in range(3))
+    if scratch is None:
+        scratch = temps.alloc_gpr()
+    chunk, load, next_chunk = (f"{loop}_{suffix}" for suffix in ("chunk", "load", "next"))
+    skip = context.new_label(f"{prefix}_mask_skip")
+    lines = StateAccessEmitter.emit_address(mask_address, "t6", mask_offset).splitlines()
+    lines.extend([
+        f"{chunk}:",
+        f"    li      {lanes}, 64",
+        f"    bgeu    {remaining}, {lanes}, {load}",
+        f"    mv      {lanes}, {remaining}",
+        f"{load}:",
+        f"    ld      {mask_bits}, 0({mask_address})",
+        f"    addi    {mask_address}, {mask_address}, 8",
+        f"    sub     {remaining}, {remaining}, {lanes}",
+        f"    bnez    {mask_bits}, {loop}",
+    ])
+    # An empty mask word advances the streams without doing any lane work.
+    for reg, step in steps:
+        distance = lanes
+        if step != 1:
+            distance = scratch
+            if isinstance(step, int):
+                lines.append(f"    slli    {distance}, {lanes}, {step.bit_length() - 1}")
+            else:
+                lines.append(f"    mul     {distance}, {lanes}, {step}")
+        lines.append(f"    add     {reg}, {reg}, {distance}")
+    lines.extend([
+        f"    j       {next_chunk}",
+        f"{loop}:",
+        f"    andi    {scratch}, {mask_bits}, 1",
+        f"    srli    {mask_bits}, {mask_bits}, 1",
+        f"    beqz    {scratch}, {skip}",
+        *active,
+        f"{skip}:", *advance,
+        f"    addi    {lanes}, {lanes}, -1",
+        f"    bnez    {lanes}, {loop}",
+        f"{next_chunk}:",
+        f"    bnez    {remaining}, {chunk}",
+    ])
+    return lines
 
 
 def emit_mask_skip_guard(

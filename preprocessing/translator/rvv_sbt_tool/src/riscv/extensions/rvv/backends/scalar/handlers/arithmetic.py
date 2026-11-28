@@ -11,14 +11,19 @@ RVV 算术指令翻译模块
 - 配合 emitter 的块级 save/restore，避免污染原程序上下文
 """
 
+from collections.abc import Callable
 from typing import List
-from riscv.frontend.literals import parse_integer_literal
-from riscv.extensions.rvv.translation.contracts import InstructionValidationError
-from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
+
 from riscv.extensions.rvv.instruction import uses_explicit_v0_mask
+from riscv.extensions.rvv.runtime.access import StateAccessEmitter
+from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
+from riscv.extensions.rvv.translation.contracts import InstructionValidationError
+from riscv.frontend.literals import parse_integer_literal
+from riscv.registers import normalize_fpr_name
 
 from riscv.extensions.rvv.backends.scalar.support import (
     _emit_element_shift,
+    _emit_forward_loop,
     _parse_vector_register_number,
     _maybe_emit_mask_skip_guard,
     _validate_vector_groups,
@@ -57,6 +62,7 @@ def _get_float_instr(suffix: str, sew: int) -> str:
             'load': 'flw',
             'store': 'fsw',
             'madd': 'fmadd.s',
+            'msub': 'fmsub.s',
             'nmsub': 'fnmsub.s',
             'add': 'fadd.s',
             'mul': 'fmul.s',
@@ -69,6 +75,7 @@ def _get_float_instr(suffix: str, sew: int) -> str:
             'load': 'fld',
             'store': 'fsd',
             'madd': 'fmadd.d',
+            'msub': 'fmsub.d',
             'nmsub': 'fnmsub.d',
             'add': 'fadd.d',
             'mul': 'fmul.d',
@@ -93,7 +100,45 @@ def _emit_load_vl_from_csr(
     lines.append(f"    ld      {vl_reg}, 0({addr_reg})  # {vl_reg} = vl (from CSR)")
 
 
+def _emit_float_lane_loop(
+    context,
+    remaining: str,
+    pointer: str,
+    size: int,
+    emit_lane: Callable[[int], list[str]],
+) -> list[str]:
+    unroll = 4
+    mask_offset = context.layout.get_offset("v0") if uses_explicit_v0_mask(context.instruction) else None
+    if mask_offset is not None or context.state.get_vlmax() < unroll:
+        return _emit_forward_loop(
+            context, remaining, emit_lane(0), ((pointer, size),),
+            mask_offset=mask_offset,
+        )
 
+    # Unroll four consecutive lanes without changing their FP operation order.
+    loop = context.new_label(context.instruction.opcode.replace(".", "_"))
+    tail, tail_loop, end = (f"{loop}_{suffix}" for suffix in ("tail", "tail_loop", "end"))
+    lines = [
+        f"    addi    {remaining}, {remaining}, {-unroll}",
+        f"    bltz    {remaining}, {tail}",
+        f"{loop}:",
+    ]
+    for lane in range(unroll):
+        lines.extend(emit_lane(lane * size))
+    lines.extend([
+        f"    addi    {pointer}, {pointer}, {unroll * size}",
+        f"    addi    {remaining}, {remaining}, {-unroll}",
+        f"    bgez    {remaining}, {loop}",
+        f"{tail}:",
+        f"    andi    {remaining}, {remaining}, {unroll - 1}",
+        f"    beqz    {remaining}, {end}",
+        f"{tail_loop}:", *emit_lane(0),
+        f"    addi    {pointer}, {pointer}, {size}",
+        f"    addi    {remaining}, {remaining}, -1",
+        f"    bnez    {remaining}, {tail_loop}",
+        f"{end}:",
+    ])
+    return lines
 
 
 
@@ -376,6 +421,47 @@ def _build_vfnmsac_vf_lines(context) -> list[str]:
     lines.append("")
     lines.append(f"{loop_label}_end:")
 
+    return lines
+
+
+def _build_vfmsac_vf_lines(context) -> list[str]:
+    vd, rs1, vs2 = context.instruction.operands[:3]
+    scalar = normalize_fpr_name(rs1)
+    if scalar is None:
+        raise ValueError(f"Expected a floating-point register, got {rs1}")
+
+    sew = context.state.sew
+    size = sew // 8
+    dst, src = (context.layout.get_offset(reg) for reg in (vd, vs2))
+    # With a midpoint base, both register slots fit in signed 12-bit offsets.
+    base = 2048 if abs(dst - src) > 2047 else min(dst, src)
+    load = _get_float_instr("load", sew)
+    store = _get_float_instr("store", sew)
+    fmsub = _get_float_instr("msub", sew)
+    temps = context.temp_register_allocator
+    remaining, pointer = temps.alloc_gpr(), temps.alloc_gpr()
+    result = temps.alloc_fpr()
+    value = temps.alloc_fpr() if src != dst else result
+
+    def emit_lane(offset: int) -> list[str]:
+        dst_addr = f"{dst - base + offset}({pointer})"
+        src_addr = f"{src - base + offset}({pointer})"
+        loads = [f"    {load:<7} {result}, {dst_addr}"]
+        if src != dst:
+            loads.append(f"    {load:<7} {value}, {src_addr}")
+        return [
+            *loads,
+            f"    {fmsub:<7} {result}, {scalar}, {value}, {result}",
+            f"    {store:<7} {result}, {dst_addr}",
+        ]
+
+    done = context.new_label("vfmsac_vf_done")
+    lines: list[str] = []
+    _emit_load_vl_from_csr(lines, remaining, remaining)
+    lines.append(f"    beqz    {remaining}, {done}")
+    lines.extend(StateAccessEmitter.emit_address(pointer, "t6", base).splitlines())
+    lines.extend(_emit_float_lane_loop(context, remaining, pointer, size, emit_lane))
+    lines.append(f"{done}:")
     return lines
 
 
@@ -1216,6 +1302,61 @@ def _build_vfredusum_vs_lines(context) -> list[str]:
     lines.append(f"    {store_instr:<7} {accum_value_fpr}, 0({addr_reg})    # {vd}[0] = {accum_value_fpr}")
 
     lines.append(f"{end_label}:")
+    return lines
+
+
+def _build_vfredosum_vs_lines(context) -> list[str]:
+    vd, vs2, vs1 = context.instruction.operands[:3]
+    sew = context.state.sew
+    load = _get_float_instr("load", sew)
+    store = _get_float_instr("store", sew)
+    add = _get_float_instr("add", sew)
+    temps = context.temp_register_allocator
+    remaining, pointer = temps.alloc_gpr(), temps.alloc_gpr()
+    acc, value = temps.alloc_fpr(), temps.alloc_fpr()
+    done = context.new_label("vfredosum_vs_done")
+    lines: list[str] = []
+
+    def emit_lane(offset: int) -> list[str]:
+        return [
+            f"    {load:<7} {value}, {offset}({pointer})",
+            f"    {add:<7} {acc}, {acc}, {value}",
+        ]
+
+    _emit_load_vl_from_csr(lines, remaining, remaining)
+    lines.append(f"    beqz    {remaining}, {done}")
+    lines.extend(StateAccessEmitter.emit_address(pointer, "t6", context.layout.get_offset(vs1)).splitlines())
+    lines.append(f"    {load:<7} {acc}, 0({pointer})")
+    lines.extend(StateAccessEmitter.emit_address(pointer, "t6", context.layout.get_offset(vs2)).splitlines())
+    lines.extend(_emit_float_lane_loop(context, remaining, pointer, sew // 8, emit_lane))
+    lines.extend(StateAccessEmitter.emit_address(pointer, "t6", context.layout.get_offset(vd)).splitlines())
+    lines.append(f"    {store:<7} {acc}, 0({pointer})")
+    lines.append(f"{done}:")
+    return lines
+
+
+def _build_vcompress_vm_lines(context) -> list[str]:
+    vd, vs2, selector = context.instruction.operands
+    sew = context.state.sew
+    size = sew // 8
+    load = _get_int_instr(sew, "load")
+    store = _get_int_instr(sew, "store")
+    temps = context.temp_register_allocator
+    remaining, src, dst, value = (temps.alloc_gpr() for _ in range(4))
+    done = context.new_label("vcompress_vm_done")
+    lines: list[str] = []
+    _emit_load_vl_from_csr(lines, remaining, remaining)
+    lines.append(f"    beqz    {remaining}, {done}")
+    lines.extend(StateAccessEmitter.emit_address(src, "t6", context.layout.get_offset(vs2)).splitlines())
+    lines.extend(StateAccessEmitter.emit_address(dst, "t6", context.layout.get_offset(vd)).splitlines())
+    lines.extend(_emit_forward_loop(
+        context, remaining, [
+            f"    {load:<7} {value}, 0({src})",
+            f"    {store:<7} {value}, 0({dst})",
+            f"    addi    {dst}, {dst}, {size}",
+        ], ((src, size),), mask_offset=context.layout.get_offset(selector), scratch=value,
+    ))
+    lines.append(f"{done}:")
     return lines
 
 

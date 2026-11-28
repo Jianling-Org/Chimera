@@ -20,19 +20,21 @@ RVV 内存指令翻译模块
 """
 
 from typing import List
-from riscv.extensions.rvv.instruction import uses_explicit_v0_mask
+
+from riscv.extensions.rvv.analysis.config import StateTracker
 from riscv.extensions.rvv.backends.scalar.support import (
     _emit_element_shift,
+    _emit_forward_loop,
     _parse_vector_register_number,
     _maybe_emit_mask_skip_guard,
     _validate_vector_groups,
 )
-from riscv.frontend.model import RVInstruction
-from riscv.extensions.rvv.analysis.config import StateTracker
-from riscv.extensions.rvv.runtime.layout import SimulatedStateLayout
+from riscv.extensions.rvv.instruction import uses_explicit_v0_mask
+from riscv.extensions.rvv.runtime.access import StateAccessEmitter
+from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS, SimulatedStateLayout
 from riscv.extensions.rvv.translation.contracts import InstructionValidationError
-from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
 from riscv.extensions.rvv.translation.temps import TempRegisterAllocator
+from riscv.frontend.model import RVInstruction
 
 
 # ============================================================================
@@ -154,37 +156,13 @@ def _parse_memory_operands(
     - `vd, (rs1)` 或 `vs3, (rs1)`
     - `vd, (rs1), rs2` 或 `vs3, (rs1), rs2`
     """
-    operands = [str(operand).strip() for operand in insn.operands]
-    op_str = insn.op_str
-
-    rs1 = None
-    rs2 = None
-
-    if '(' in op_str:
-        start = op_str.rfind('(') + 1
-        end = op_str.rfind(')')
-        rs1 = op_str[start:end].strip()
-
-        if expect_stride:
-            # 这里必须优先相信结构化 `operands`，不能再从 `op_str` 的最后一段去取。
-            #
-            # 原因是 masked form 会把 `v0.t` 放到最后一个逗号字段：
-            # - `vlse32.v v8, (a0), a1, v0.t`
-            # - 如果继续用 `parts[-1]`，就会把 `v0.t` 错认成 stride；
-            # - 而 parser 已经把 stride 稳定地放在 `operands[2]`。
-            if len(operands) >= 3:
-                rs2 = operands[2].strip()
-    else:
-        if len(operands) >= 2:
-            rs1 = operands[1].strip()
-        if expect_stride and len(operands) >= 3:
-            rs2 = operands[2].strip()
-
-    if not rs1:
-        raise ValueError(f"无法解析 base address: {insn.opcode} {insn.op_str}")
-    if expect_stride and not rs2:
+    operands = insn.operands
+    rs1 = operands[1].strip().partition("(")[2].removesuffix(")").strip()
+    if not expect_stride:
+        return rs1, None
+    rs2 = operands[2].strip()
+    if not rs2:
         raise ValueError(f"无法解析 stride operand: {insn.opcode} {insn.op_str}")
-
     return rs1, rs2
 
 
@@ -725,122 +703,39 @@ def _build_vsse32_v_lines(context) -> list[str]:
 
 
 # ============================================================================
-# Segmented load/store (vlseg2e*.v / vsseg2e*.v / vlsseg2e*.v / vssseg2e*.v)
+# Segmented load/store
 # ============================================================================
 
-def _emit_vlseg2_v(
-    insn: RVInstruction,
-    state: StateTracker,
-    allocator: SimulatedStateLayout,
-    new_label,
-    sew: int,
-    is_strided: bool
-) -> List[str]:
-    """
-    通用的 `segment count = 2` 向量加载翻译函数。
-
-    支持两类语义：
-    - unit-stride: `vlseg2e*.v`
-    - strided: `vlsseg2e*.v`
-
-    对于每个逻辑元素 `i`：
-    - segment 0 读取到第一个寄存器组
-    - segment 1 读取到第二个寄存器组
-
-    地址计算规则：
-    - unit-stride: `base + i * (2 * element_size) + k * element_size`
-    - strided: `base + i * stride + k * element_size`
-    其中 `k ∈ {0, 1}`。
-    """
-    lines = []
-    operands = insn.operands
-
-    if len(operands) < 2:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = operands[0]
-
+def _build_segment_load_lines(context, *, eew: int, fields: int, is_strided: bool) -> list[str]:
+    insn = context.instruction
+    vd = insn.operands[0]
     rs1, rs2 = _parse_memory_operands(insn, expect_stride=is_strided)
-    segment_offsets = _get_segment_group_offsets(vd, state, allocator, segment_count=2, eew=sew)
+    offsets = _get_segment_group_offsets(vd, context.state, context.layout, fields, eew)
+    size = eew // 8
+    load = _get_int_load_instr(eew)
+    store = _get_int_store_instr(eew)
+    temps = context.temp_register_allocator
+    remaining, src, dst, value = (temps.alloc_gpr() for _ in range(4))
+    done = context.new_label(f"{insn.opcode.replace('.', '_')}_done")
+    mask_offset = context.layout.get_offset("v0") if uses_explicit_v0_mask(insn) else None
 
-    element_size = sew // 8
-    tuple_size = element_size * 2
-    load_instr = _get_int_load_instr(sew)
-    store_instr = _get_int_store_instr(sew)
-
-    # segmented load 需要同时管理：
-    # - `vl` 循环计数；
-    # - 逻辑元素索引 `i`；
-    # - 向量寄存器内的字节偏移；
-    # - tuple 地址；
-    # - 当前 segment 的向量地址。
-    # 这里同样采用动态 temp 分配，避免与 base/stride 的 `t*` 输入冲突。
-    temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
-    vl_reg = temps.alloc_gpr()
-    index_reg = temps.alloc_gpr()
-    temp_reg = temps.alloc_gpr()
-    addr_reg = temps.alloc_gpr()
-
-    lines.append(f"    # {insn.opcode}: segmented load -> {vd} (NF=2)")
-    if is_strided:
-        lines.append(f"    # 地址语义: mem[{rs1} + i * {rs2} + k * {element_size}]")
-    else:
-        lines.append(f"    # 地址语义: mem[{rs1} + i * {tuple_size} + k * {element_size}]")
-    lines.append("    # segment 0 / segment 1 会分别写入相邻的两个向量寄存器组")
-
-    _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=temp_reg)
-
-    loop_label = new_label(insn.opcode.replace('.', '_'))
-    lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
-
-    lines.append(f"    addi    {index_reg}, {vl_reg}, -1          # {index_reg} = i")
-    skip_label = _maybe_emit_mask_skip_guard(
-        lines=lines,
-        insn=insn,
-        new_label=new_label,
-        element_index_reg=index_reg,
-        mask_chunk_reg=addr_reg,
-        shift_reg=temp_reg,
-        label_prefix=f"{insn.opcode.replace('.', '_')}_mask_skip",
-    )
-
-    if is_strided:
-        lines.append(f"    mul     {temp_reg}, {index_reg}, {rs2}       # {temp_reg} = i * stride")
-    else:
-        lines.append(f"    li      {temp_reg}, {tuple_size}")
-        lines.append(f"    mul     {temp_reg}, {index_reg}, {temp_reg}          # {temp_reg} = i * tuple_size")
-    lines.append(f"    add     {addr_reg}, {temp_reg}, {rs1}       # {addr_reg} = 当前 tuple 的基地址")
-
-    lines.append(f"    {load_instr:<7} {index_reg}, 0({addr_reg})   # 读取 segment 0")
-    lines.append(f"    addi    {temp_reg}, {vl_reg}, -1")
-    _emit_element_shift(lines, element_size=element_size, shift_reg=temp_reg)
-    lines.append(f"    li      {addr_reg}, {segment_offsets[0]}")
-    lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {temp_reg}")
-    lines.append(f"    {store_instr:<7} {index_reg}, 0({addr_reg})")
-
-    lines.append(f"    addi    {index_reg}, {vl_reg}, -1")
-    if is_strided:
-        lines.append(f"    mul     {temp_reg}, {index_reg}, {rs2}       # {temp_reg} = i * stride")
-    else:
-        lines.append(f"    li      {temp_reg}, {tuple_size}")
-        lines.append(f"    mul     {temp_reg}, {index_reg}, {temp_reg}          # {temp_reg} = i * tuple_size")
-    lines.append(f"    add     {addr_reg}, {temp_reg}, {rs1}       # {addr_reg} = 当前 tuple 的基地址")
-    lines.append(f"    {load_instr:<7} {index_reg}, {element_size}({addr_reg})   # 读取 segment 1")
-    lines.append(f"    addi    {temp_reg}, {vl_reg}, -1")
-    _emit_element_shift(lines, element_size=element_size, shift_reg=temp_reg)
-    lines.append(f"    li      {addr_reg}, {segment_offsets[1]}")
-    lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {temp_reg}")
-    lines.append(f"    {store_instr:<7} {index_reg}, 0({addr_reg})")
-
-    if skip_label is not None:
-        lines.append(f"{skip_label}:")
-    lines.append(f"    addi    {vl_reg}, {vl_reg}, -1")
-    lines.append(f"    j       {loop_label}")
-    lines.append(f"{loop_label}_end:")
-
+    lines = [f"    # {insn.opcode}: segmented load -> {vd} (NF={fields})"]
+    _emit_load_vl_from_csr(lines, vl_reg=remaining, addr_reg=remaining)
+    lines.append(f"    beqz    {remaining}, {done}")
+    lines.append(f"    mv      {src}, {rs1}")
+    lines.extend(StateAccessEmitter.emit_address(dst, "t6", offsets[0]).splitlines())
+    active = []
+    for field, offset in enumerate(offsets):
+        active.extend([
+            f"    {load:<7} {value}, {field * size}({src})",
+            f"    {store:<7} {value}, {offset - offsets[0]}({dst})",
+        ])
+    src_step = rs2 if rs2 is not None else fields * size
+    lines.extend(_emit_forward_loop(
+        context, remaining, active, ((src, src_step), (dst, size)),
+        mask_offset=mask_offset, scratch=value,
+    ))
+    lines.append(f"{done}:")
     return lines
 
 
@@ -855,7 +750,7 @@ def _emit_vsseg2_v(
     """
     通用的 `segment count = 2` 向量存储翻译函数。
 
-    这里与 `_emit_vlseg2_v()` 相反：
+    分段存储：
     - 从两个相邻向量寄存器组中分别取出 element `i`
     - 再写回到目标 memory tuple 的 `k=0/1` 位置。
     """
@@ -938,15 +833,6 @@ def _emit_vsseg2_v(
     return lines
 
 
-def _build_vlseg2e32_v_lines(context) -> list[str]:
-    """翻译 `vlseg2e32.v` 指令。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlseg2_v(insn, state, allocator, new_label, sew=32, is_strided=False)
-
-
 def _build_vsseg2e32_v_lines(context) -> list[str]:
     """翻译 `vsseg2e32.v` 指令。"""
     insn = context.instruction
@@ -954,15 +840,6 @@ def _build_vsseg2e32_v_lines(context) -> list[str]:
     allocator = context.layout
     new_label = context.new_label
     return _emit_vsseg2_v(insn, state, allocator, new_label, sew=32, is_strided=False)
-
-
-def _build_vlsseg2e32_v_lines(context) -> list[str]:
-    """翻译 `vlsseg2e32.v` 指令。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlseg2_v(insn, state, allocator, new_label, sew=32, is_strided=True)
 
 
 def _build_vssseg2e32_v_lines(context) -> list[str]:
@@ -974,15 +851,6 @@ def _build_vssseg2e32_v_lines(context) -> list[str]:
     return _emit_vsseg2_v(insn, state, allocator, new_label, sew=32, is_strided=True)
 
 
-def _build_vlseg2e64_v_lines(context) -> list[str]:
-    """翻译 `vlseg2e64.v` 指令。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlseg2_v(insn, state, allocator, new_label, sew=64, is_strided=False)
-
-
 def _build_vsseg2e64_v_lines(context) -> list[str]:
     """翻译 `vsseg2e64.v` 指令。"""
     insn = context.instruction
@@ -990,15 +858,6 @@ def _build_vsseg2e64_v_lines(context) -> list[str]:
     allocator = context.layout
     new_label = context.new_label
     return _emit_vsseg2_v(insn, state, allocator, new_label, sew=64, is_strided=False)
-
-
-def _build_vlsseg2e64_v_lines(context) -> list[str]:
-    """翻译 `vlsseg2e64.v` 指令。"""
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    return _emit_vlseg2_v(insn, state, allocator, new_label, sew=64, is_strided=True)
 
 
 def _build_vssseg2e64_v_lines(context) -> list[str]:

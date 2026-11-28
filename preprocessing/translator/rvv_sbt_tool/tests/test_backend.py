@@ -912,7 +912,8 @@ def test_dispatch_vlseg2e32_vsseg2e32():
     )
     assert '.L_vlseg2e32_v_loop_' in vlseg_output
     assert 'segmented load' in vlseg_output
-    assert '1536' in vlseg_output, "第二个 segment 应落到 v12 组首"
+    assert re.search(r"addi\s+t\d,\s+t6,\s+1024", vlseg_output)
+    assert re.search(r"sw\s+t\d,\s+512\(t\d\)", vlseg_output), "第二个 segment 应落到 v12 组首"
     assert 'lw' in vlseg_output
     assert 'sw' in vlseg_output
 
@@ -957,7 +958,7 @@ def test_dispatch_vlsseg2e64_vssseg2e64():
         _lower(dispatcher, vlsseg_insn, state, allocator).assembly_lines
     )
     assert '.L_vlsseg2e64_v_loop_' in vlsseg_output
-    assert 'i * a4' in vlsseg_output
+    assert re.search(r"add\s+(t\d),\s+\1,\s+a4", vlsseg_output)
     assert 'ld' in vlsseg_output
     assert 'sd' in vlsseg_output
 

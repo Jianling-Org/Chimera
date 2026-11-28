@@ -154,7 +154,11 @@ def render() -> str:
         lines,
         title="标量 RV64 后端",
         registry=scalar,
-        note="逐元素在 RV64 上执行；未注册 opcode 通过公共 `UnsupportedInstructionError` 失败。",
+        note=(
+            "在 RV64 上执行；未注册 opcode 通过公共 `UnsupportedInstructionError` 失败。"
+            "分段加载按 EEW/SEW 计算 EMUL，并要求 NFIELDS × EMUL ≤ 8。"
+            "`vcompress.vm` 的第三个操作数指定掩码寄存器。"
+        ),
     )
     _render_registry(
         lines,

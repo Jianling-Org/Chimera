@@ -243,6 +243,7 @@ def build_scalar_registry() -> HandlerRegistry:
 
     arithmetic_specs = (
         ("vfmacc.vf", "vd, rs1, vs2", ("vd", "fp-rs1", "vs2"), 3, arithmetic._build_vfmacc_vf_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
+        ("vfmsac.vf", "vd, rs1, vs2", ("vd", "fp-rs1", "vs2"), 3, arithmetic._build_vfmsac_vf_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfnmsac.vf", "vd, rs1, vs2", ("vd", "fp-rs1", "vs2"), 3, arithmetic._build_vfnmsac_vf_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfmacc.vv", "vd, vs1, vs2", ("vd", "vs1", "vs2"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfwmacc.vv", "wide vd, narrow vs1, narrow vs2", ("wide-vd", "narrow-vs1", "narrow-vs2"), 3, arithmetic._build_vfwmacc_vv_lines, frozenset({32}), True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
@@ -257,7 +258,9 @@ def build_scalar_registry() -> HandlerRegistry:
         ("vmv.v.i", "vd, simm5", ("vd", "simm5"), 2, arithmetic._build_vmv_v_i_lines, _ALL_SEWS, False, False, MaskPolicy.FORBIDDEN, "bit-preserving", "exact-integer"),
         ("vmv.v.x", "vd, rs1", ("vd", "rs1"), 2, arithmetic._build_vmv_v_x_lines, _ALL_SEWS, False, False, MaskPolicy.FORBIDDEN, "bit-preserving", "exact-integer"),
         ("vmv.s.x", "vd, rs1", ("vd", "rs1"), 2, arithmetic._build_vmv_s_x_lines, _ALL_SEWS, True, False, MaskPolicy.FORBIDDEN, "bit-preserving", "exact-integer"),
+        ("vfredosum.vs", "vd(m1), vs2(LMUL), vs1(m1)", ("vd-m1", "vs2-lmul", "vs1-m1"), 3, arithmetic._build_vfredosum_vs_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfredusum.vs", "vd(m1), vs2(LMUL), vs1(m1)", ("vd-m1", "vs2-lmul", "vs1-m1"), 3, arithmetic._build_vfredusum_vs_lines, _FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
+        ("vcompress.vm", "vd, vs2, vs1(mask)", ("vd", "vs2", "vs1-mask"), 3, arithmetic._build_vcompress_vm_lines, _ALL_SEWS, False, False, MaskPolicy.FORBIDDEN, "bit-preserving", "not-applicable"),
         ("vid.v", "vd", ("vd",), 1, arithmetic._build_vid_v_lines, _ALL_SEWS, False, False, MaskPolicy.FORBIDDEN, "unsigned-index", "exact-integer"),
         ("vfncvt.f.xu.w", "narrow vd, wide unsigned vs2", ("narrow-vd", "wide-unsigned-vs2"), 2, arithmetic._build_vfncvt_f_xu_w_lines, frozenset({32}), False, False, MaskPolicy.V0_ONLY, "unsigned-integer-to-floating-point", "architectural-frm"),
         ("vfmul.vf", "vd, vs2, fp-rs1", ("vd", "vs2", "fp-rs1"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
@@ -311,13 +314,9 @@ def build_scalar_registry() -> HandlerRegistry:
         ("vsse64.v", "vs3, (rs1), rs2", ("vs3", "base", "byte-stride"), 3, memory._build_vsse64_v_lines, "memory-store"),
         ("vlse32.v", "vd, (rs1), rs2", ("vd", "base", "byte-stride"), 3, memory._build_vlse32_v_lines, "memory-load"),
         ("vsse32.v", "vs3, (rs1), rs2", ("vs3", "base", "byte-stride"), 3, memory._build_vsse32_v_lines, "memory-store"),
-        ("vlseg2e64.v", "tuple vd, (rs1)", ("tuple-vd", "base"), 2, memory._build_vlseg2e64_v_lines, "memory-load"),
         ("vsseg2e64.v", "tuple vs3, (rs1)", ("tuple-vs3", "base"), 2, memory._build_vsseg2e64_v_lines, "memory-store"),
-        ("vlsseg2e64.v", "tuple vd, (rs1), rs2", ("tuple-vd", "base", "byte-stride"), 3, memory._build_vlsseg2e64_v_lines, "memory-load"),
         ("vssseg2e64.v", "tuple vs3, (rs1), rs2", ("tuple-vs3", "base", "byte-stride"), 3, memory._build_vssseg2e64_v_lines, "memory-store"),
-        ("vlseg2e32.v", "tuple vd, (rs1)", ("tuple-vd", "base"), 2, memory._build_vlseg2e32_v_lines, "memory-load"),
         ("vsseg2e32.v", "tuple vs3, (rs1)", ("tuple-vs3", "base"), 2, memory._build_vsseg2e32_v_lines, "memory-store"),
-        ("vlsseg2e32.v", "tuple vd, (rs1), rs2", ("tuple-vd", "base", "byte-stride"), 3, memory._build_vlsseg2e32_v_lines, "memory-load"),
         ("vssseg2e32.v", "tuple vs3, (rs1), rs2", ("tuple-vs3", "base", "byte-stride"), 3, memory._build_vssseg2e32_v_lines, "memory-store"),
     )
     for opcode, form, order, count, builder, category in memory_specs:
@@ -336,5 +335,22 @@ def build_scalar_registry() -> HandlerRegistry:
             rounding_policy="not-applicable",
             state_writes=("vreg",) if category == "memory-load" else (),
         )
+
+    for eew in (32, 64):
+        for prefix, fields in (("vlseg", 2), ("vlsseg", 2), ("vlseg", 4), ("vlseg", 8)):
+            strided = prefix == "vlsseg"
+            order = ("tuple-vd", "base", "byte-stride") if strided else ("tuple-vd", "base")
+            _register(
+                registry,
+                opcode=f"{prefix}{fields}e{eew}.v",
+                category="memory-load",
+                form="tuple vd, (rs1), rs2" if strided else "tuple vd, (rs1)",
+                operand_order=order,
+                min_operands=len(order),
+                builder=partial(memory._build_segment_load_lines, eew=eew, fields=fields, is_strided=strided),
+                mask_policy=MaskPolicy.V0_ONLY,
+                signedness="signed-byte-stride" if strided else "not-applicable",
+                rounding_policy="not-applicable",
+            )
 
     return registry

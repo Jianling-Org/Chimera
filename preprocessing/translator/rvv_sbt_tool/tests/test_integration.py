@@ -932,9 +932,9 @@ def test_masked_vlsseg2e32_v_inline():
 """
     _, output = _translate_inline_asm(asm)
 
-    assert "# masked form:" in output
-    assert ".L_vlsseg2e32_v_mask_skip_loop_" in output
-    assert "segment 0" in output
+    assert re.search(r"beqz\s+\w+,\s+\.L_vlsseg2e32_v_mask_skip_loop_\d+", output)
+    assert re.search(r"sw\s+\w+,\s+0\(\w+\)", output)
+    assert re.search(r"sw\s+\w+,\s+128\(\w+\)", output)
 
 
 
