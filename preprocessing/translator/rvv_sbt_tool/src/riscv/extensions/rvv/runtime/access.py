@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from riscv.extensions.rvv.runtime.contract import LEGACY_OUTPUT_CONTRACT, RVV256_TO_RVV1024
+from riscv.extensions.rvv.runtime.contract import LEGACY_OUTPUT_CONTRACT, RVV256_TO_RVV1024, RVV1024_TO_RVV256
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS, SimulatedStateLayout
 
 
@@ -75,7 +75,7 @@ class StateAccessEmitter:
     def emit_base_load_phases(
         self, *, tls_state: bool = True,
     ) -> tuple[list[str], list[str]]:
-        """Split the reverse contract's Initial-Exec load around register spills.
+        """Split canonical contracts' Initial-Exec load around register spills.
 
         The first phase only loads the GOT offset into t6; the second adds tp.
         Other contracts and modes keep their complete sequence in phase two.
@@ -98,6 +98,14 @@ class StateAccessEmitter:
             self.state_symbol == RVV256_TO_RVV1024.state_symbol
             and self.lookup_profile == RVV256_TO_RVV1024.lookup_profile
             and self.non_tls_state_symbol == RVV256_TO_RVV1024.non_tls_state_symbol
+        ) or (
+            self.state_symbol == RVV1024_TO_RVV256.state_symbol
+            and self.lookup_profile == RVV1024_TO_RVV256.lookup_profile
+            and self.non_tls_state_symbol == RVV1024_TO_RVV256.non_tls_state_symbol
+        ) or (
+            self.state_symbol == LEGACY_OUTPUT_CONTRACT.state_symbol
+            and self.lookup_profile == LEGACY_OUTPUT_CONTRACT.lookup_profile
+            and self.non_tls_state_symbol == LEGACY_OUTPUT_CONTRACT.non_tls_state_symbol
         ):
             return prefix, suffix
         return [], [*prefix, *suffix]

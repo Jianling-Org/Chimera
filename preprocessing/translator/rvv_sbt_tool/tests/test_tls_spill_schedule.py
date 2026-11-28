@@ -62,14 +62,15 @@ def spilled(lines):
             for reg,offset in [match.groups()]}
 
 
+@pytest.mark.parametrize('contract',[LEGACY_OUTPUT_CONTRACT,RVV256_TO_RVV1024,RVV1024_TO_RVV256])
 @pytest.mark.parametrize('t6_role',ROLES)
 @pytest.mark.parametrize('sp_role',ROLES)
 @pytest.mark.parametrize('fp_output',[False,True])
 @pytest.mark.parametrize('mode',['initial-exec','helper'])
-def test_wrapper_preserves_spill_slots_and_complete_scalar_state(t6_role,sp_role,fp_output,mode):
+def test_wrapper_preserves_spill_slots_and_complete_scalar_state(t6_role,sp_role,fp_output,mode,contract):
     result=synthetic(t6_role,sp_role,fp_output)
     instruction=RVInstruction(0,'wrapper_probe','',operands=[])
-    emitter=access(mode=mode)
+    emitter=access(contract,mode=mode)
     current=VectorBlockEmitter(emitter).wrap(instruction,result)
     if mode=='helper':assert 'la.tls.ie' not in '\n'.join(current)
     else:
@@ -110,16 +111,17 @@ def test_phase_api_flattens_to_existing_base_load(contract,mode,tls_state):
     else:
         expected=[f"    la.tls.ie t6, {contract.state_symbol}", "    add     t6, t6, tp"]
     assert [*prefix,*suffix]==current.emit_base_load(tls_state=tls_state)==expected
-    eligible=contract==RVV256_TO_RVV1024 and mode=='initial-exec' and tls_state
+    eligible=mode=='initial-exec' and tls_state
     assert bool(prefix)==eligible
     if eligible:
         assert prefix==[f'    la.tls.ie t6, {contract.state_symbol}']
         assert suffix==['    add     t6, t6, tp']
 
 
+@pytest.mark.parametrize('contract',[LEGACY_OUTPUT_CONTRACT,RVV256_TO_RVV1024])
 @pytest.mark.parametrize('changes',[{'state_symbol':'different_state'},{'lookup_profile':1},{'non_tls_state_symbol':'different_fixture'}])
-def test_reverse_contract_must_match_all_three_fields(changes):
-    current=replace(access(),**changes)
+def test_contract_must_match_all_three_fields(contract,changes):
+    current=replace(access(contract),**changes)
     prefix,suffix=current.emit_base_load_phases()
     assert prefix==[] and suffix==current.emit_base_load()
 
