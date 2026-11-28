@@ -149,6 +149,9 @@ class PatchSafepointsStep:
                 offset_map.mapping[original_rva]
                 for original_rva in safe_rvas
                 if original_rva in offset_map.mapping
+            } | {
+                target_rva for target_rva, original_rva in offset_map.reverse_aliases.items()
+                if original_rva in safe_rvas
             })
             patched[key] = self._patch_library(
                 context,

@@ -211,6 +211,7 @@ class TranslatorFormat:
     target_label_prefix: str
     entry_label_suffix: str
     label_pattern: str
+    reverse_alias_prefixes: tuple[str, ...] = ()
 
 
 class BuildToolchain(Protocol):

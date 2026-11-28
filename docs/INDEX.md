@@ -34,7 +34,7 @@
 | [docs/developer/abi/bpf-uprobe.md](developer/abi/bpf-uprobe.md) | BPF 可迁移文件注册接口 |
 | [docs/developer/abi/compiler-metadata.md](developer/abi/compiler-metadata.md) | 编译器元数据 |
 | [docs/developer/abi/manifest-v2.md](developer/abi/manifest-v2.md) | Workspace 清单（Manifest v2） |
-| [docs/developer/abi/offset-map-v1.md](developer/abi/offset-map-v1.md) | 地址映射 ABI v1 |
+| [docs/developer/abi/offset-map-v1.md](developer/abi/offset-map-v1.md) | 地址映射 ABI v1/v2 |
 | [docs/developer/abi/runtime-v1.md](developer/abi/runtime-v1.md) | 运行时 ABI v1 |
 | [docs/developer/abi/safety-v1.md](developer/abi/safety-v1.md) | 安全表 ABI v1 |
 | [docs/developer/analysis-state-memory.md](developer/analysis-state-memory.md) | 分析状态内存：紧凑逐地址状态 |

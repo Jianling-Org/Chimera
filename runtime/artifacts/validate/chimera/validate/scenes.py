@@ -114,8 +114,8 @@ def validate_linux_riscv64_rvv_topology(
         offset_map = records("variant", variant.variant_id, "offset-map", "elf")
         if len(translated) != 1 or translated[0].abi != 1:
             raise ValueError(f"variant {variant.variant_id} lacks translated-code v1")
-        if len(offset_map) != 1 or offset_map[0].abi != 1:
-            raise ValueError(f"variant {variant.variant_id} lacks offset-map v1")
+        if len(offset_map) != 1 or offset_map[0].abi not in (1, 2):
+            raise ValueError(f"variant {variant.variant_id} lacks offset-map v1/v2")
 
 
 @dataclass(frozen=True)

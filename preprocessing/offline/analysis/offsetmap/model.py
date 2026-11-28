@@ -1,6 +1,6 @@
 """Products of one translation-variant Offset-map analysis."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
 from array import array
@@ -41,6 +41,7 @@ class OffsetMapArtifact:
     document: Path
     library: Path
     original_base: int
+    reverse_aliases: Mapping[int, int] = field(default_factory=dict)
 
 
 __all__ = ["OffsetMapArtifact"]

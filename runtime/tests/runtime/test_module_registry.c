@@ -24,7 +24,8 @@ int chimera_linux_module_range(const char *runtime_name, int is_main,
                                uint64_t *base, uint64_t *end);
 
 static const struct chimera_offset_entry loader_forward[] = {{0, 0}};
-static const struct chimera_reverse_entry loader_reverse[] = {{0, 0}};
+static const struct chimera_reverse_entry loader_reverse[] = {{0, 0}, {8, 0}};
+static uint64_t loader_map_abi = 1, loader_forward_count, loader_reverse_count;
 static const struct chimera_safety_entry loader_safety[] = {{0, 1}};
 static uint64_t loader_original_base;
 static size_t loader_open_count;
@@ -60,16 +61,15 @@ void *chimera_linux_open_workspace_library(
 
 void *chimera_linux_lookup_symbol(void *handle, const char *symbol) {
     static const uint64_t one = UINT64_C(1);
-    static const uint64_t zero = UINT64_C(0);
     (void)handle;
     if (loader_fail_symbol && strstr(symbol, loader_fail_symbol)) return NULL;
     if (strstr(symbol, "translated_code_abi_v1")
         || strstr(symbol, "translation_fingerprint_")
-        || strstr(symbol, "offset_map_abi")
         || strstr(symbol, "safety_abi")
         || strstr(symbol, "safety_count")) return (void *)&one;
-    if (strstr(symbol, "forward_count")
-        || strstr(symbol, "reverse_count")) return (void *)&zero;
+    if (strstr(symbol, "offset_map_abi")) return &loader_map_abi;
+    if (strstr(symbol, "forward_count")) return &loader_forward_count;
+    if (strstr(symbol, "reverse_count")) return &loader_reverse_count;
     if (strstr(symbol, "forward_entries")) return (void *)loader_forward;
     if (strstr(symbol, "reverse_entries")) return (void *)loader_reverse;
     if (strstr(symbol, "safety_entries")) return (void *)loader_safety;
@@ -121,6 +121,8 @@ static void initialize_loader_fixture(
     memset(fixture, 0, sizeof(*fixture));
     loader_open_count = 0;
     loader_fail_symbol = NULL;
+    loader_map_abi = 1;
+    loader_forward_count = loader_reverse_count = 0;
     fixture_text(fixture->modules[0].module_id,
                  sizeof(fixture->modules[0].module_id), "main");
     fixture_text(fixture->modules[0].role,
@@ -295,6 +297,27 @@ int main(void) {
     uint64_t mapped = UINT64_C(0xfeedface);
 
     assert(chimera_registry_validate(&registry));
+    {
+        static const struct chimera_reverse_entry aliases[] = {
+            {0x10, 0x20}, {0x20, 0x10}, {0x40, 0x20}, {0x80, 0x10},
+        };
+        static const struct chimera_reverse_entry orphan[] = {
+            {0x10, 0x20}, {0x20, 0x30}, {0x80, 0x10},
+        };
+        variants[0].reverse = aliases;
+        variants[0].reverse_count = 4;
+        assert(chimera_registry_validate(&registry));
+        assert(chimera_map_to_original(&registry, 0x5020, &mapped) && mapped == 0x1010);
+        assert(chimera_map_to_original(&registry, 0x5040, &mapped) && mapped == 0x1020);
+        assert(chimera_map_to_translated(&registry, TEST_ROUTE_A, 0x1010, &mapped) && mapped == 0x5080);
+        assert(chimera_map_to_original(&registry, 0x5040, &mapped));
+        assert(chimera_query_safety(&registry, mapped, &decision) && decision.is_safe);
+        variants[0].reverse = orphan;
+        variants[0].reverse_count = 3;
+        assert(!chimera_registry_validate(&registry));
+        variants[0].reverse = reverse;
+        variants[0].reverse_count = 2;
+    }
     {
         struct chimera_no_link_entry sites[] = {
             {0x5030, 320, 296, 0x10}, {0x5040, 320, 296, 0x20},
@@ -642,6 +665,38 @@ int main(void) {
                         UINT64_C(1), "runtime", "safety-b.so");
         assert(!load_fixture(&fixture));
         assert(loader_open_count == 0);
+    }
+    {
+        struct loader_fixture fixture;
+        struct chimera_registry loaded;
+        initialize_loader_fixture(&fixture, "256", "1024");
+        fixture.artifacts[2].abi = 2;
+        loader_map_abi = 2;
+        loader_forward_count = 1;
+        loader_reverse_count = 2;
+        assert(load_fixture_into(&fixture, &loaded));
+        assert(chimera_map_to_original(&loaded, 0x5008, &mapped) && mapped == 0x1000);
+        assert(chimera_map_to_translated(&loaded, chimera_rvv_route_id(256, 1024),
+                                         0x1000, &mapped) && mapped == 0x5000);
+        chimera_capabilities_destroy(&loaded);
+
+        initialize_loader_fixture(&fixture, "256", "1024");
+        loader_forward_count = 1;
+        loader_reverse_count = 2;
+        assert(!load_fixture(&fixture));
+        initialize_loader_fixture(&fixture, "256", "1024");
+        fixture.artifacts[2].abi = 2;
+        assert(!load_fixture(&fixture));
+        initialize_loader_fixture(&fixture, "256", "1024");
+        loader_map_abi = 2;
+        assert(!load_fixture(&fixture));
+        initialize_loader_fixture(&fixture, "256", "1024");
+        fixture.manifest.artifact_count = 2;
+        assert(!load_fixture(&fixture) && loader_open_count == 0);
+        initialize_loader_fixture(&fixture, "256", "1024");
+        append_artifact(&fixture, "map-v2", "variant", "variant", "offset-map", "elf",
+                        UINT64_C(2), "runtime", "map-v2.so");
+        assert(!load_fixture(&fixture) && loader_open_count == 0);
     }
     return 0;
 }

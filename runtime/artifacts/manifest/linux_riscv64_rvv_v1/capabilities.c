@@ -140,8 +140,15 @@ static int validate_artifact_contracts(
     size_t registration_count, supported_count;
     registrations = chimera_scene_capability_registrations(&registration_count);
     supported = chimera_scene_supported_capabilities(&supported_count);
-    return chimera_capability_validate_manifest(
-        registrations, registration_count, supported, supported_count, manifest);
+    size_t vi;
+    if (!chimera_capability_validate_manifest(
+            registrations, registration_count, supported, supported_count, manifest)) return 0;
+    /* The registration limits each ABI separately; exactly one map is required in total. */
+    for (vi = 0; vi < manifest->variant_count; ++vi) {
+        if (artifact_count(manifest, "variant", manifest->variants[vi].variant_id,
+                           "offset-map", "elf") != 1) return 0;
+    }
+    return 1;
 }
 
 static int chimera_load_variant(

@@ -9,11 +9,11 @@ from ..core.workspace import sha256_file
 from .model import OffsetMapArtifact, PackedOffsetMapping
 from ..translation.model import ensure_production_outputs_are_writable
 from .codegen import (
-    OFFSET_MAP_ABI_VERSION,
     export_asm,
     export_json,
     parse_asm_source,
     parse_translated_dump,
+    parse_translated_aliases,
 )
 
 
@@ -77,6 +77,10 @@ class OffsetMapStep:
                 translator_format,
                 disassembly_format,
             )
+            aliases = parse_translated_aliases(
+                translated.translated_dump, labels, translator_format,
+                disassembly_format, absolute,
+            )
             del labels
             original_base = context.platform.load_base(module.selected_path)
             translated_base = context.platform.load_base(translated.library)
@@ -85,7 +89,12 @@ class OffsetMapStep:
                 for original, target in absolute.items()
                 if original >= original_base and target >= translated_base
             }
-            del absolute
+            reverse_aliases = {
+                target - translated_base: original - original_base
+                for target, original in aliases.items()
+                if original >= original_base and target >= translated_base
+            }
+            del absolute, aliases
             mapping = PackedOffsetMapping(mapping)
             table = (
                 context.stage / spec.offset_map_assembly_path
@@ -101,8 +110,9 @@ class OffsetMapStep:
             symbol_namespace = (
                 spec.symbol_namespace
             )
-            export_asm(mapping, table, symbol_namespace, emitter=emitter)
-            export_json(mapping, document)
+            abi = export_asm(mapping, table, symbol_namespace, emitter=emitter,
+                             reverse_aliases=reverse_aliases)
+            export_json(mapping, document, reverse_aliases=reverse_aliases)
             context.platform.runner.run(
                 context.toolchain.compiler.compile([table], library)
             )
@@ -113,6 +123,7 @@ class OffsetMapStep:
                 document=document,
                 library=library,
                 original_base=original_base,
+                reverse_aliases=reverse_aliases,
             )
             owner_id = (
                 spec.variant_id
@@ -124,7 +135,7 @@ class OffsetMapStep:
                 owner_id=owner_id,
                 capability="offset-map",
                 representation="elf",
-                abi=OFFSET_MAP_ABI_VERSION,
+                abi=abi,
                 required_by=frozenset({"runtime"}),
                 path=library.relative_to(context.stage).as_posix(),
                 sha256=sha256_file(library),

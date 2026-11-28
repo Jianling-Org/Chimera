@@ -209,7 +209,7 @@ class TranslatedCodeV1Tests(unittest.TestCase):
                 ),
                 (
                     "offset-map-abi", verify_offset_map_json, offset_path,
-                    replace(offset_map, abi=2),
+                    replace(offset_map, abi=3),
                     "invalid offset-map JSON owner or ABI",
                 ),
             )

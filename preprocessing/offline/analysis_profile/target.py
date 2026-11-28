@@ -339,9 +339,9 @@ def validate_linux_riscv64_rvv_publication(manifest) -> None:
             raise ValueError(
                 f"variant {variant.variant_id} requires one translated-code v1 ELF"
             )
-        if len(offset_map) != 1 or offset_map[0].abi != 1:
+        if len(offset_map) != 1 or offset_map[0].abi not in (1, 2):
             raise ValueError(
-                f"variant {variant.variant_id} requires one offset-map v1 ELF"
+                f"variant {variant.variant_id} requires one offset-map v1/v2 ELF"
             )
 
 

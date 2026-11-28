@@ -246,6 +246,58 @@ class PatchSafepointsTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(self.library.read_bytes(), image)
 
+    def test_replayed_v2_map_keeps_aliases_for_safepoint_patching(self):
+        from chimera.preprocess.offline.analysis_profile.replay import replay_offset_map
+        from chimera.preprocess.offline.analysis.toolchain.translator import ExternalTranslator
+        from chimera.preprocess.offline.analysis.toolchain.objdump import LinuxObjdump
+
+        context = self._context()
+        translated = context.require_global("translations")[self.key]
+        translated.assembly.write_text(
+            f"fixture_translated:\nbranch_j_target_{TEXT_VADDR + 0x10:x}:\n"
+            f"branch_j_target_{TEXT_VADDR + 0x20:x}:\n"
+            f"chimera_rvv1024_warm_{TEXT_VADDR + 0x10:x}:\n"
+        )
+        translated.translated_dump.parent.mkdir(parents=True, exist_ok=True)
+        translated.translated_dump.write_text(
+            f"{TEXT_VADDR:x} <fixture_translated>:\n"
+            f"{TEXT_VADDR:x} <branch_j_target_{TEXT_VADDR + 0x10:x}>:\n"
+            f"{TEXT_VADDR + 4:x} <branch_j_target_{TEXT_VADDR + 0x20:x}>:\n"
+            f"{TEXT_VADDR + 6:x} <chimera_rvv1024_warm_{TEXT_VADDR + 0x10:x}>:\n"
+        )
+        for relative in (self.spec.offset_map_assembly_path, self.spec.offset_map_document_path,
+                         self.spec.offset_map_library_path):
+            path = self.stage / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("replay fixture")
+        self.session.registry.register_artifact(ArtifactRecord(
+            self.spec.offset_map_artifact_id, "variant", self.spec.owner_id,
+            "offset-map", "elf", 2, frozenset({"runtime"}),
+            str(self.spec.offset_map_library_path), sha256(b"replay fixture").hexdigest(),
+        ))
+        context = replace(context, services=SimpleNamespace(
+            platform=context.platform,
+            toolchain=SimpleNamespace(
+                translator=ExternalTranslator(python="python"),
+                disassembler=LinuxObjdump("objdump"),
+            ),
+        ))
+        restored = replay_offset_map({}, context)
+        mapping = restored.require_global("offset_maps")[self.key]
+        self.assertEqual(mapping.mapping, {0x10: 0, 0x20: 4})
+        self.assertEqual(mapping.reverse_aliases, {6: 0x10})
+        patched = PatchSafepointsStep().run(restored)
+        self.assertEqual(patched.require_global("patched_safepoints"), {self.key: 3})
+
+    def test_all_aliases_of_a_safe_source_instruction_are_patched(self):
+        context = self._context()
+        original = context.require_global("offset_maps")[self.key]
+        replacement = replace(original, mapping={0x10: 0, 0x20: 4}, reverse_aliases={6: 0x10})
+        context = context.put_global("offset_maps", {self.key: replacement})
+        updated = PatchSafepointsStep().run(context)
+        self.assertEqual(updated.require_global("patched_safepoints"), {self.key: 3})
+        self.assertEqual(struct.unpack_from("<I", self.library.read_bytes(), TEXT_FILE_OFFSET + 6)[0],
+                         0x00100073)
     def test_missing_unpatched_copy_is_rejected_without_touching_library(self) -> None:
         self.unpatched_library.unlink()
         before = self.library.read_bytes()

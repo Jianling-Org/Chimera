@@ -1,4 +1,4 @@
-"""Generate variant-namespaced Offset-map ABI v1 address maps."""
+"""Generate variant-namespaced Offset-map ABI v1/v2 address maps."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 OFFSET_MAP_ABI_VERSION = 1
+OFFSET_MAP_ALIASES_ABI_VERSION = 2
 
 
 def _read_lines(path):
@@ -67,8 +68,48 @@ def parse_translated_dump(
             label.endswith(translator_format.entry_label_suffix)
             and label in translated_to_original
         ):
-            mapping[translated_to_original[label]] = translated_address
+            mapping.setdefault(translated_to_original[label], translated_address)
     return mapping
+
+
+def parse_translated_aliases(path, translated_to_original, translator_format,
+                             disassembly_format, mapping) -> dict[int, int]:
+    """Retain additional instruction boundaries without changing reentry targets."""
+    labels = re.compile(disassembly_format.dump_label_pattern)
+    prefixes = translator_format.reverse_alias_prefixes
+    pattern = re.compile("(?:" + "|".join(map(re.escape, prefixes)) + r")([0-9a-fA-F]+)") if prefixes else None
+    aliases = {}
+    for line in _read_lines(path):
+        match = labels.search(line)
+        if match is None:
+            continue
+        target, label = int(match.group(1), 16), match.group(2)
+        alias = pattern.fullmatch(label) if pattern else None
+        original = int(alias.group(1), 16) if alias else translated_to_original.get(label)
+        if original is None:
+            continue
+        if original not in mapping:
+            raise ValueError(f"reverse alias has no canonical entry: {label}")
+        if target != mapping[original]:
+            if target in aliases and aliases[target] != original:
+                raise ValueError(f"conflicting reverse alias at {target:#x}")
+            aliases[target] = original
+    return aliases
+
+
+def _reverse_entries(mapping, reverse_aliases):
+    reverse = {}
+    for original, target in mapping.items():
+        if target in reverse and reverse[target] != original:
+            raise ValueError(f"conflicting canonical entries at {target:#x}")
+        reverse[target] = original
+    for target, original in (reverse_aliases or {}).items():
+        if original not in mapping:
+            raise ValueError(f"reverse alias has no canonical entry: {original:#x}")
+        if target in reverse and reverse[target] != original:
+            raise ValueError(f"conflicting reverse alias at {target:#x}")
+        reverse[target] = original
+    return sorted(reverse.items())
 
 
 def export_asm(
@@ -77,19 +118,21 @@ def export_asm(
     module_name: str,
     *,
     emitter=None,
-) -> None:
+    reverse_aliases=None,
+) -> int:
     """Emit an offset-map table through the target-selected emitter."""
     symbol = _safe_symbol(module_name)
     prefix = f"chimera_{symbol}"
     forward = sorted(mapping.items())
-    reverse = sorted((translated, original) for original, translated in mapping.items())
+    reverse = _reverse_entries(mapping, reverse_aliases)
+    abi = OFFSET_MAP_ALIASES_ABI_VERSION if reverse_aliases else OFFSET_MAP_ABI_VERSION
     if emitter is None or not callable(getattr(emitter, "emit_u64_table", None)):
         raise RuntimeError(
             "offset-map artifact emitter capability is required"
         )
     selected = emitter
     selected.emit_u64_table(output_path, (
-        (f"{prefix}_offset_map_abi", ((OFFSET_MAP_ABI_VERSION,),)),
+        (f"{prefix}_offset_map_abi", ((abi,),)),
         (f"{prefix}_forward_entries", (
             (original, translated) for original, translated in forward
         )),
@@ -99,13 +142,17 @@ def export_asm(
         )),
         (f"{prefix}_reverse_count", ((len(reverse),),)),
     ))
+    return abi
 
 
-def export_json(mapping: dict[int, int], output_path: str | Path) -> None:
+def export_json(mapping: dict[int, int], output_path: str | Path, *, reverse_aliases=None) -> None:
     # Match the existing indented JSON byte for byte without retaining a
     # second object graph and a whole-document string for large programs.
+    if reverse_aliases:
+        _reverse_entries(mapping, reverse_aliases)
+    abi = OFFSET_MAP_ALIASES_ABI_VERSION if reverse_aliases else OFFSET_MAP_ABI_VERSION
     with Path(output_path).open("w", encoding="utf-8") as output:
-        output.write('{\n  "format": "chimera-offset-map-v1",\n  "entries": [')
+        output.write('{\n  "format": "chimera-offset-map-v' + str(abi) + '",\n  "entries": [')
         count = 0
         for original in sorted(mapping):
             translated = mapping[original]
@@ -115,7 +162,16 @@ def export_json(mapping: dict[int, int], output_path: str | Path) -> None:
             output.write("\n".join("    " + line for line in
                 json.dumps(row, ensure_ascii=False, indent=2).splitlines()))
             count += 1
-        output.write("\n  ]\n}\n" if count else "]\n}\n")
+        output.write("\n  ]" if count else "]")
+        if reverse_aliases:
+            output.write(',\n  "reverse_aliases": [')
+            for index, (target, original) in enumerate(sorted(reverse_aliases.items())):
+                output.write(",\n" if index else "\n")
+                row = {"translated": target, "original": original}
+                output.write("\n".join("    " + line for line in
+                    json.dumps(row, indent=2).splitlines()))
+            output.write("\n  ]")
+        output.write("\n}\n")
 
 
 def _safe_symbol(name: str) -> str:

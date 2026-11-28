@@ -109,6 +109,7 @@ static int load_offset_map(const struct chimera_capability_context *context) {
     char prefix[512];
     void *map;
     if (!context->variant || !context->variant_record
+        || context->variant->forward || context->variant->reverse
         || !symbol_prefix(prefix, sizeof(prefix),
                           context->variant_record->variant_id)) return 0;
     map = chimera_linux_open_workspace_library(
@@ -119,10 +120,12 @@ static int load_offset_map(const struct chimera_capability_context *context) {
     reverse_count = lookup(map, prefix, "reverse_count");
     forward = lookup(map, prefix, "forward_entries");
     reverse = lookup(map, prefix, "reverse_entries");
-    if (!abi || *abi != CHIMERA_OFFSET_MAP_ABI_V1
+    if (!abi || *abi != context->artifact->abi
+        || (*abi != CHIMERA_OFFSET_MAP_ABI_V1 && *abi != CHIMERA_OFFSET_MAP_ABI_V2)
         || !forward_count || !reverse_count || !forward || !reverse
         || *forward_count > (uint64_t)SIZE_MAX
-        || *reverse_count > (uint64_t)SIZE_MAX) return 0;
+        || *reverse_count > (uint64_t)SIZE_MAX
+        || (*abi == CHIMERA_OFFSET_MAP_ABI_V1 && *forward_count != *reverse_count)) return 0;
     context->variant->forward = forward;
     context->variant->forward_count = (size_t)*forward_count;
     context->variant->reverse = reverse;
@@ -133,8 +136,10 @@ static int load_offset_map(const struct chimera_capability_context *context) {
 static const struct chimera_capability_registration registrations[] = {
     {CHIMERA_OWNER_VARIANT, "translated-code", "elf", UINT64_C(1),
      1u, 1u, load_translated_code},
-    {CHIMERA_OWNER_VARIANT, "offset-map", "elf", UINT64_C(1),
-     1u, 1u, load_offset_map},
+    {CHIMERA_OWNER_VARIANT, "offset-map", "elf", CHIMERA_OFFSET_MAP_ABI_V1,
+     0u, 1u, load_offset_map},
+    {CHIMERA_OWNER_VARIANT, "offset-map", "elf", CHIMERA_OFFSET_MAP_ABI_V2,
+     0u, 1u, load_offset_map},
     {CHIMERA_OWNER_MODULE, "safety", "elf", UINT64_C(1),
      0u, 1u, load_safety},
 };

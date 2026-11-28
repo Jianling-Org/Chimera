@@ -51,7 +51,7 @@ static int validate_variant(const struct chimera_translation_variant *variant,
     uint64_t translated_span;
     if (!variant || !variant->body
         || variant->translated_base >= variant->translated_end
-        || variant->forward_count != variant->reverse_count
+        || variant->forward_count > variant->reverse_count
         || (!variant->forward && variant->forward_count)
         || (!variant->reverse && variant->reverse_count)
         || (!variant->no_link && variant->no_link_count)) return 0;
@@ -75,6 +75,9 @@ static int validate_variant(const struct chimera_translation_variant *variant,
                 >= variant->forward[index].original_rva)) return 0;
     }
     for (index = 0; index < variant->reverse_count; ++index) {
+        uint64_t canonical;
+        if (!forward_lookup(variant->forward, variant->forward_count,
+                            variant->reverse[index].original_rva, &canonical)) return 0;
         if (variant->reverse[index].original_rva >= original_span
             || variant->reverse[index].translated_rva >= translated_span
             || (index && variant->reverse[index - 1].translated_rva

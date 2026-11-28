@@ -16,6 +16,7 @@ from chimera.preprocess.offline.analysis.build_runtime.model import RuntimeArtif
 from chimera.preprocess.offline.analysis.offsetmap.codegen import (
     parse_asm_source,
     parse_translated_dump,
+    parse_translated_aliases,
 )
 from chimera.preprocess.offline.analysis.offsetmap.model import OffsetMapArtifact
 from chimera.preprocess.offline.analysis.program_model.parser import parse_dump
@@ -189,11 +190,19 @@ def replay_offset_map(_parameters: Mapping[str, Any], context):
         absolute = parse_translated_dump(
             translated.translated_dump, labels, translator_format, disassembly_format
         )
+        aliases = parse_translated_aliases(
+            translated.translated_dump, labels, translator_format, disassembly_format, absolute
+        )
         original_base = context.platform.load_base(module.selected_path)
         translated_base = context.platform.load_base(translated.library)
         mapping = {
             original - original_base: target - translated_base
             for original, target in absolute.items()
+            if original >= original_base and target >= translated_base
+        }
+        reverse_aliases = {
+            target - translated_base: original - original_base
+            for target, original in aliases.items()
             if original >= original_base and target >= translated_base
         }
         assembly = context.stage / spec.offset_map_assembly_path
@@ -205,7 +214,7 @@ def replay_offset_map(_parameters: Mapping[str, Any], context):
             and item.owner_id == spec.owner_id
             and item.capability == "offset-map"
             and item.representation == "elf"
-            and item.abi == 1
+            and item.abi == (2 if reverse_aliases else 1)
         ]
         if len(offset_records) != 1:
             raise RebuildMissingUpstream(
@@ -225,6 +234,7 @@ def replay_offset_map(_parameters: Mapping[str, Any], context):
             document=document,
             library=library,
             original_base=original_base,
+            reverse_aliases=reverse_aliases,
         )
     return context.put_global("offset_maps", mappings)
 

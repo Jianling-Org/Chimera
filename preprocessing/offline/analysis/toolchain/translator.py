@@ -13,6 +13,7 @@ class ExternalTranslator:
         # Match emitted assembler symbols, including $ in C++ lambda names.
         self._format = TranslatorFormat(
             target_label_prefix="branch_j_target_",
+            reverse_alias_prefixes=("chimera_rvv1024_warm_", "chimera_rvv256_warm_"),
             entry_label_suffix="_translated",
             label_pattern=r"^\s*([A-Za-z_.$][A-Za-z0-9_.$]*):\s*(?:#.*)?$",
         )

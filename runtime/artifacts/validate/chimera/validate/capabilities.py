@@ -22,7 +22,7 @@ from chimera.runtime.scene_contracts import (
 
 
 SAFETY_ABI_VERSION = 1
-OFFSET_MAP_ABI_VERSION = 1
+OFFSET_MAP_ABI_VERSIONS = (1, 2)
 TRANSLATED_CODE_ABI_VERSION = 1
 
 
@@ -135,7 +135,7 @@ def verify_translated_elf(
 def verify_offset_map_elf(
     path: Path, artifact: ArtifactRecord, manifest: WorkspaceManifest, settings
 ) -> None:
-    if artifact.owner_kind != "variant" or artifact.abi != OFFSET_MAP_ABI_VERSION:
+    if artifact.owner_kind != "variant" or artifact.abi not in OFFSET_MAP_ABI_VERSIONS:
         raise CapabilityVerificationError("invalid offset-map ELF owner or ABI")
     prefix = f"chimera_{_safe_symbol(artifact.owner_id)}"
     _require_symbols(path, settings, {
@@ -173,10 +173,10 @@ def _json_document(path: Path) -> dict[str, object]:
 def verify_offset_map_json(
     path: Path, artifact: ArtifactRecord, manifest: WorkspaceManifest, settings
 ) -> None:
-    if artifact.owner_kind != "variant" or artifact.abi != OFFSET_MAP_ABI_VERSION:
+    if artifact.owner_kind != "variant" or artifact.abi not in OFFSET_MAP_ABI_VERSIONS:
         raise CapabilityVerificationError("invalid offset-map JSON owner or ABI")
     document = _json_document(path)
-    if document.get("format") != "chimera-offset-map-v1":
+    if document.get("format") != f"chimera-offset-map-v{artifact.abi}":
         raise CapabilityVerificationError("unsupported offset-map JSON format")
 
 

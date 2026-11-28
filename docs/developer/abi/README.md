@@ -7,7 +7,7 @@
 | [Workspace Manifest](manifest-v2.md) | 2 | 离线 registry、安装器、Python 校验器、C Runtime |
 | [Runtime ABI](runtime-v1.md) | 1 | 场景构建器、launcher、Runtime、翻译器 |
 | [安全表 ABI](safety-v1.md) | 1 | 安全点分析、补丁步骤、Runtime |
-| [地址映射 ABI](offset-map-v1.md) | 1 | 翻译与映射步骤、Runtime 查询 |
+| [地址映射 ABI](offset-map-v1.md) | 1、2 | 翻译与映射步骤、Runtime 查询 |
 | [编译器元数据](compiler-metadata.md) | 当前节格式 | patched LLVM、插件、安全分析读取器 |
 | [BPF 注册接口](bpf-uprobe.md) | 当前队列布局 | Python 注册器、配套内核 |
 
