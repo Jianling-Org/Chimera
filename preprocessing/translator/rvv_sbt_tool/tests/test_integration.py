@@ -1029,8 +1029,16 @@ def test_vfmul_vf_avoids_fpr_temp_conflict():
         func_name="foo",
     )
 
-    assert re.search(r"\bf(?:lw|ld)\s+ft0,\s+0\(t3\)", output) is None, "vfmul.vf should not load vector data into scalar source ft0"
-    assert "fmul.s  ft2, ft1, ft0" in output or "fmul.d  ft2, ft1, ft0" in output, "vfmul.vf should use alternate temps and keep ft0 as scalar input"
+    translated = parser.parse_string(output)
+    multiplies = [insn for insn in translated if insn.opcode == "fmul.s"]
+    assert multiplies
+    for insn in multiplies:
+        assert insn.operands[2] == "ft0"
+        assert "ft0" not in insn.operands[:2]
+    assert not any(
+        insn.opcode == "flw" and insn.operands[0] == "ft0"
+        for insn in translated
+    )
 
 
 

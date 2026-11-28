@@ -11,6 +11,7 @@ from riscv.extensions.rvv.translation.temps import TempRegisterAllocator
 
 def apply_vstart_policy(
     context: HandlerContext, plan: LoweringPlan, fragments: AssemblyFragments,
+    *, preserves_zero_vstart: bool = False,
 ) -> AssemblyFragments:
     policy = plan.spec.vstart_policy
     if policy is VStartPolicy.NOT_APPLICABLE or not (
@@ -30,6 +31,9 @@ def apply_vstart_policy(
             "    ebreak                          # unsupported nonzero source vstart",
             f"{ready}:",
         )
+    # The caller may prove that the body leaves a checked zero unchanged.
+    if preserves_zero_vstart and policy is VStartPolicy.REQUIRE_ZERO:
+        return AssemblyFragments(prefix + fragments.body_lines, fragments.post_state_lines)
     clear = (
         f"    li      {temp}, {CSR_OFFSETS['vstart']:#x}",
         f"    add     {temp}, t6, {temp}  # {STATE_BASE_MARKER}",

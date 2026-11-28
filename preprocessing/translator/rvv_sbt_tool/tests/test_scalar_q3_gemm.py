@@ -31,6 +31,7 @@ class Case:
     sew: int
     lmul: float = 1
     masked: bool = False
+    scalar: int = SCALAR
 
     @property
     def instruction(self):
@@ -63,12 +64,30 @@ def _cases():
                 result.append(Case(source, sew, 2, masked))
         for source in ("vsrl.vx v8, v8, a0", "vmacc.vx v8, a0, v8"):
             result.append(Case(source, sew, 8))
+        for shift in (0, 1, sew - 1, sew, 63, 64):
+            result.append(Case("vsrl.vx v8, v8, a0", sew, scalar=shift))
+        for immediate in (-16, 0, 15):
+            result.append(Case(f"vand.vi v31, v31, {immediate}", sew))
+            for masked in (False, True):
+                result.append(Case(f"vadd.vi v8, v8, {immediate}", sew, 2, masked))
+        for shift in (0, 1, 7, 15, 31):
+            for op in ("vsll.vi", "vsrl.vi"):
+                result.append(Case(f"{op} v8, v8, {shift}", sew, 2))
+        result.append(Case("vor.vv v8, v16, v8", sew, 2))
+        result.append(Case("vor.vv v8, v8, v16", sew, 2))
+        result.append(Case("vor.vv v8, v8, v8", sew, 2))
+        result.append(Case("vsub.vx v8, v8, t6", sew, 2))
         result.append(Case("vmseq.vi v0, v0, -1", sew, 1))
         result.append(Case("vmseq.vi v0, v16, -1", sew, 2, True))
+        result.append(Case("vmseq.vi v8, v16, 15", sew, 2, True))
+        result.append(Case("vadd.vi v8, v16, -16", sew, 2, True))
+        for scalar in ("t0", "t1", "t2", "a0", "a1", "a2", "a3"):
+            result.append(Case(f"vmacc.vx v8, {scalar}, v8", sew, 2))
     for sew in (8, 16, 32):
         for masked in (False, True):
             result.append(Case("vwmacc.vv v8, v16, v24", sew, 2, masked))
         result.append(Case("vwmacc.vv v8, v10, v16", sew, 2))
+        result.append(Case("vwmacc.vv v8, v16, v16", sew, 2))
     for sew in (16, 32, 64):
         for masked in (False, True):
             result.append(Case("vzext.vf2 v8, v16", sew, 2, masked))
@@ -114,6 +133,7 @@ def _cases():
     ("vfcvt.f.x.v v8, v16", "sew=16,lmul=1"),
     ("vor.vv v9, v16, v24", "sew=16,lmul=2"),
     ("vmseq.vi v17, v16, 0", "sew=16,lmul=2"),
+    ("vmseq.vi v0, v0, 0, v0.t", "sew=8,lmul=1"),
     ("vle16.v v8, (a0)", "sew=8,lmul=8"),
     ("vle8.v v0, (a0), v0.t", "sew=8,lmul=1"),
     ("vmacc.vx v0, a0, v16, v0.t", "sew=16,lmul=1"),
@@ -206,7 +226,7 @@ def _int_float(value, width, rm):
     return bits, int(bool(remainder))
 
 
-def _fixture(case, vl, rm=0, half_start=None, mask_off=False):
+def _fixture(case, vl, rm=0, half_start=None, mask_byte=0xAA):
     initial = bytearray((i * 37 + 13) & 255 for i in range(SIZE))
     insn = AsmParser().parse_string(case.instruction)[0]
     op, args = insn.opcode, insn.operands
@@ -230,7 +250,8 @@ def _fixture(case, vl, rm=0, half_start=None, mask_off=False):
             value = half_start + i if half_start is not None else special[i % len(special)]
             _write(initial, source, i, source_bits, value)
     if case.masked:
-        initial[CANARY:CANARY + 128] = bytes([0 if mask_off else 0xAA]) * 128
+        initial[CANARY:CANARY + 128] = (bytes((i * 73 + 19) & 255 for i in range(128))
+                                      if mask_byte is None else bytes([mask_byte]) * 128)
     expected = bytearray(initial)
     flags = 8
     if op.startswith("vmv"):
@@ -249,12 +270,13 @@ def _fixture(case, vl, rm=0, half_start=None, mask_off=False):
         else:
             x = _read(initial, source, i, source_bits)
             if op == "vand.vi": value = x & int(args[2])
+            elif op == "vadd.vi": value = x + int(args[2])
             elif op == "vor.vv": value = x | _read(initial, args[2], i, source_bits)
             elif op == "vsll.vi": value = x << (int(args[2]) % case.sew)
             elif op == "vsrl.vi": value = x >> (int(args[2]) % case.sew)
-            elif op == "vsrl.vx": value = x >> (SCALAR % case.sew)
-            elif op == "vsub.vx": value = x - SCALAR
-            elif op == "vmacc.vx": value = _read(initial, args[0], i, case.sew) + x * SCALAR
+            elif op == "vsrl.vx": value = x >> (case.scalar % case.sew)
+            elif op == "vsub.vx": value = x - case.scalar
+            elif op == "vmacc.vx": value = _read(initial, args[0], i, case.sew) + x * case.scalar
             elif op == "vzext.vf2": value = x
             elif op == "vmseq.vi":
                 offset = CANARY + int(args[0][1:]) * 128 + i // 8
@@ -333,7 +355,7 @@ __asm__(".globl simulated_cpu_state\n.set simulated_cpu_state, fixture + 64\n");
 extern const uint8_t inputs[], outputs[], memory[];
 typedef void (*probe)(uint64_t, const uint8_t *);
 @DECLARATIONS@
-struct test { probe run; unsigned flags; unsigned rm; };
+struct test { probe run; unsigned flags; unsigned rm; uint64_t scalar; };
 static const struct test cases[] = { @CASES@ };
 static void put(char c) { *(volatile char *)0x10000000 = c; }
 static void number(unsigned n) { if (n >= 10) number(n / 10); put('0' + n % 10); }
@@ -342,7 +364,7 @@ int main(void) {
         for (unsigned i = 0; i < SIZE; i++) fixture[i] = inputs[c * SIZE + i];
         unsigned fcsr = (cases[c].rm << 5) | 8;
         __asm__ volatile("csrw fcsr, %0" :: "r"(fcsr));
-        cases[c].run(UINT64_C(0xfedcba987654321d), memory);
+        cases[c].run(cases[c].scalar, memory);
         __asm__ volatile("csrr %0, fcsr" : "=r"(fcsr));
         if (fcsr != ((cases[c].rm << 5) | cases[c].flags)) {
             put('R'); number(c); put(' '); number(fcsr); put('\n'); return 1;
@@ -376,12 +398,19 @@ def test_scalar_q3_instructions_execute_without_vector_or_half_extensions(tmp_pa
         body = body.replace(".L_", f".L_probe_{n}_")
         assert not any(i.opcode.startswith("v") for i in AsmParser().parse_string(body))
         scalar = "a1" if insn.opcode.startswith("vle") else "a0"
+        scalar_setup = scalar_check = ""
+        if insn.opcode == "vmacc.vx":
+            register = insn.operands[1]
+            scalar_setup = f"    mv {register}, a0\n"
+            scalar_check = f"    bne {register}, a0, trap\n"
         functions.append(f"""
 .globl probe_{n}
 probe_{n}:
     mv t6, {scalar}
     fmv.d.x ft0, a0
+{scalar_setup}
 {body}
+{scalar_check}
     bne t6, {scalar}, trap
     fmv.x.d t1, ft0
     bne t1, a0, trap
@@ -389,20 +418,23 @@ probe_{n}:
 """)
         declarations.append(f"extern void probe_{n}(uint64_t, const uint8_t *);")
         maximum = int(1024 * case.lmul / case.sew)
-        lengths = sorted({length for length in (0, 1, 7, 8, 9, 63, 64, 65, maximum - 1, maximum)
+        lengths = sorted({length for length in (0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17,
+                                                63, 64, 65, maximum - 1, maximum)
                           if 0 <= length <= maximum})
-        variants = [(vl, rm, None, off)
+        masks = ((0, 0xAA, 0xFF, 0x81, None) if insn.opcode in ("vmseq.vi", "vadd.vi")
+                 else (0, 0xAA)) if case.masked else (0xAA,)
+        variants = [(vl, rm, None, mask)
                     for vl in lengths
                     for rm in (range(5) if insn.opcode == "vfcvt.f.x.v" else (0,))
-                    for off in ((False, True) if case.masked else (False,))]
+                    for mask in masks]
         if n == len(cases) - 1:
-            variants = [(256, 0, base, False) for base in range(0, 65536, 256)]
-        for vl, rm, half_start, off in variants:
-            initial, expected, flags = _fixture(case, vl, rm, half_start, off)
+            variants = [(256, 0, base, 0xAA) for base in range(0, 65536, 256)]
+        for vl, rm, half_start, mask in variants:
+            initial, expected, flags = _fixture(case, vl, rm, half_start, mask)
             inputs.extend(initial)
             outputs.extend(expected)
-            table.append(f"{{probe_{n}, {flags}, {rm}}}")
-            descriptions.append((case, vl, rm, half_start, off))
+            table.append(f"{{probe_{n}, {flags}, {rm}, UINT64_C({case.scalar})}}")
+            descriptions.append((case, vl, rm, half_start, mask))
     (tmp_path / "inputs.bin").write_bytes(inputs)
     (tmp_path / "outputs.bin").write_bytes(outputs)
     (tmp_path / "memory.bin").write_bytes(MEMORY)

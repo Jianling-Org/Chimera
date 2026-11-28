@@ -20,6 +20,7 @@ RVV 内存指令翻译模块
 """
 
 from typing import List
+from riscv.extensions.rvv.instruction import uses_explicit_v0_mask
 from riscv.extensions.rvv.backends.scalar.support import (
     _emit_element_shift,
     _parse_vector_register_number,
@@ -251,47 +252,31 @@ def _emit_vle_v(
 
     lines.append(f"    # {insn.opcode}: {vd} = mem[{rs1}]")
 
-    # 从 CSR 加载 vl
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
-
-    # 循环体
     loop_label = new_label(insn.opcode.replace('.', '_'))
-    lines.append(f"{loop_label}:")
     lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
-
-    # 计算元素偏移
-    lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
-    skip_label = _maybe_emit_mask_skip_guard(
-        lines=lines,
-        insn=insn,
-        new_label=new_label,
-        element_index_reg=element_offset_reg,
-        mask_chunk_reg=addr_reg,
-        shift_reg=csr_addr_reg,
-        label_prefix=f"{insn.opcode.replace('.', '_')}_mask_skip",
-    )
-    _emit_element_shift(lines, element_size=element_size, shift_reg=element_offset_reg)
-
-    # Keep a guest t6 base in the second source position so VectorBlockEmitter
-    # can distinguish it from the internal `add address, t6, offset` form.
-    lines.append(f"    add     {addr_reg}, {element_offset_reg}, {rs1}")
-    lines.append(f"    {load_instr:<7} {data_reg}, 0({addr_reg})")
-
-    # 这里复用 `csr_addr_reg` 和 `addr_reg` 计算向量寄存器写回地址，
-    # 避免引入更多无谓的 scratch 寄存器。
-    lines.append(f"    li      {csr_addr_reg}, {vd_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {store_instr:<7} {data_reg}, 0({addr_reg})")
-
-    # 更新循环计数器
-    if skip_label is not None:
+    lines.append(f"    mv      {element_offset_reg}, {vl_reg}")
+    _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
+    lines.extend((f"    li      {csr_addr_reg}, {vd_offset}",
+                  f"    add     {csr_addr_reg}, t6, {csr_addr_reg}",
+                  f"    add     {csr_addr_reg}, {csr_addr_reg}, {element_offset_reg}",
+                  f"    add     {addr_reg}, {element_offset_reg}, {rs1}"))
+    masked = uses_explicit_v0_mask(insn)
+    if masked:
+        mask_shift = temps.alloc_gpr()
+    # Preserve descending element order and the original guest access width.
+    lines.extend((f"{loop_label}:", f"    addi    {vl_reg}, {vl_reg}, -1",
+                  f"    addi    {csr_addr_reg}, {csr_addr_reg}, {-element_size}",
+                  f"    addi    {addr_reg}, {addr_reg}, {-element_size}"))
+    skip_label = (_maybe_emit_mask_skip_guard(
+        lines, insn, new_label, vl_reg, element_offset_reg, mask_shift,
+        f"{insn.opcode.replace('.', '_')}_mask_skip",
+    ) if masked else None)
+    lines.extend((f"    {load_instr:<7} {data_reg}, 0({addr_reg})",
+                  f"    {store_instr:<7} {data_reg}, 0({csr_addr_reg})"))
+    if skip_label:
         lines.append(f"{skip_label}:")
-    lines.append(f"    addi    {vl_reg}, {vl_reg}, -1")
-    lines.append(f"    j       {loop_label}")
-
-    # 循环结束
-    lines.append(f"{loop_label}_end:")
+    lines.extend((f"    bnez    {vl_reg}, {loop_label}", f"{loop_label}_end:"))
 
     return lines
 
@@ -378,45 +363,31 @@ def _emit_vse_v(
 
     lines.append(f"    # {insn.opcode}: mem[{rs1}] = {vs3}")
 
-    # 从 CSR 加载 vl
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
-
-    # 循环体
     loop_label = new_label(insn.opcode.replace('.', '_'))
-    lines.append(f"{loop_label}:")
     lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
-
-    # 计算元素偏移
-    lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
-    skip_label = _maybe_emit_mask_skip_guard(
-        lines=lines,
-        insn=insn,
-        new_label=new_label,
-        element_index_reg=element_offset_reg,
-        mask_chunk_reg=addr_reg,
-        shift_reg=csr_addr_reg,
-        label_prefix=f"{insn.opcode.replace('.', '_')}_mask_skip",
-    )
-    _emit_element_shift(lines, element_size=element_size, shift_reg=element_offset_reg)
-
-    # 从向量寄存器加载
-    lines.append(f"    li      {csr_addr_reg}, {vs3_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {load_instr:<7} {data_reg}, 0({addr_reg})")
-
-    # 存储到内存
-    lines.append(f"    add     {addr_reg}, {element_offset_reg}, {rs1}")
-    lines.append(f"    {store_instr:<7} {data_reg}, 0({addr_reg})")
-
-    # 更新循环计数器
-    if skip_label is not None:
+    lines.append(f"    mv      {element_offset_reg}, {vl_reg}")
+    _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
+    lines.extend((f"    li      {csr_addr_reg}, {vs3_offset}",
+                  f"    add     {csr_addr_reg}, t6, {csr_addr_reg}",
+                  f"    add     {csr_addr_reg}, {csr_addr_reg}, {element_offset_reg}",
+                  f"    add     {addr_reg}, {element_offset_reg}, {rs1}"))
+    masked = uses_explicit_v0_mask(insn)
+    if masked:
+        mask_shift = temps.alloc_gpr()
+    # Preserve descending element order and the original guest access width.
+    lines.extend((f"{loop_label}:", f"    addi    {vl_reg}, {vl_reg}, -1",
+                  f"    addi    {csr_addr_reg}, {csr_addr_reg}, {-element_size}",
+                  f"    addi    {addr_reg}, {addr_reg}, {-element_size}"))
+    skip_label = (_maybe_emit_mask_skip_guard(
+        lines, insn, new_label, vl_reg, element_offset_reg, mask_shift,
+        f"{insn.opcode.replace('.', '_')}_mask_skip",
+    ) if masked else None)
+    lines.extend((f"    {load_instr:<7} {data_reg}, 0({csr_addr_reg})",
+                  f"    {store_instr:<7} {data_reg}, 0({addr_reg})"))
+    if skip_label:
         lines.append(f"{skip_label}:")
-    lines.append(f"    addi    {vl_reg}, {vl_reg}, -1")
-    lines.append(f"    j       {loop_label}")
-
-    # 循环结束
-    lines.append(f"{loop_label}_end:")
+    lines.extend((f"    bnez    {vl_reg}, {loop_label}", f"{loop_label}_end:"))
 
     return lines
 

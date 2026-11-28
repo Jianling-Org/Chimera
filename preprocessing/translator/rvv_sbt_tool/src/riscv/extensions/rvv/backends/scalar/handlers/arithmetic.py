@@ -15,6 +15,7 @@ from typing import List
 from riscv.frontend.literals import parse_integer_literal
 from riscv.extensions.rvv.translation.contracts import InstructionValidationError
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
+from riscv.extensions.rvv.instruction import uses_explicit_v0_mask
 
 from riscv.extensions.rvv.backends.scalar.support import (
     _emit_element_shift,
@@ -492,125 +493,52 @@ def _build_vadd_vv_lines(context) -> list[str]:
 
 
 # ============================================================================
-# vfmacc.vv 指令翻译
+# vfmacc.vv / vfmul.vf 指令翻译
 # ============================================================================
 
-def _build_vfmacc_vv_lines(context) -> list[str]:
-    """
-    翻译 vfmacc.vv 指令 (向量-向量乘加)
-
-    格式: vfmacc.vv vd, vs1, vs2, vm
-    语义: vd[i] = +(vs1[i] * vs2[i]) + vd[i]
-    :return: 生成的汇编代码行列表
-    """
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    lines = []
-    operands = insn.operands
-
-    if len(operands) < 3:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = operands[0]   # 目标向量寄存器
-    vs1 = operands[1]  # 源向量寄存器 1
-    vs2 = operands[2]  # 源向量寄存器 2
-
-    vd_offset = allocator.get_offset(vd)
-    vs1_offset = allocator.get_offset(vs1)
-    vs2_offset = allocator.get_offset(vs2)
-
-    element_size = state.sew // 8
-
-    load_instr = _get_float_instr('load', state.sew)
-    store_instr = _get_float_instr('store', state.sew)
-    madd_instr = _get_float_instr('madd', state.sew)
-
-    # 这里虽然只有向量操作数，但统一迁到 allocator 后，
-    # 后续维护时就不再需要人工记忆哪些 handler “理论上不会冲突"。
+def _build_float_elementwise_lines(context) -> list[str]:
+    """Lower floating multiply and vector multiply-accumulate with advancing pointers."""
+    insn, state, layout = context.instruction, context.state, context.layout
+    vd, vs1, operand = insn.operands[:3]
+    accumulate = insn.opcode == "vfmacc.vv"
+    sources = [vs1, operand] if accumulate else [vs1]
+    _validate_vector_groups(context, state.sew, [(reg, state.sew) for reg in sources])
+    load = _get_float_instr('load', state.sew)
+    store = _get_float_instr('store', state.sew)
+    size = state.sew // 8
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
-    csr_addr_reg = temps.alloc_gpr()
-    element_offset_reg = temps.alloc_gpr()
-    addr_reg = temps.alloc_gpr()
-    source_rhs_fpr = temps.alloc_fpr()
-    source_lhs_fpr = temps.alloc_fpr()
-    accum_value_fpr = temps.alloc_fpr()
-
-    lines.append(f"# vfmacc.vv {vd}, {vs1}, {vs2}")
-    lines.append(f"# Semantic: {vd}[i] += {vs1}[i] * {vs2}[i]")
-    lines.append(f"# SEW = {state.sew}-bit, vl 从 CSR 动态读取")
-    lines.append("")
-
-    _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
-    lines.append("")
-
-    loop_label = new_label("vfmacc_vv")
-    lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
-    lines.append("")
-
-    lines.append("    # 计算元素索引和偏移")
-    lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
-    skip_label = _maybe_emit_mask_skip_guard(
-        lines=lines,
-        insn=insn,
-        new_label=new_label,
-        element_index_reg=element_offset_reg,
-        mask_chunk_reg=addr_reg,
-        shift_reg=csr_addr_reg,
-        label_prefix="vfmacc_vv_mask_skip",
-    )
-    _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
-
-    # 加载 vs2[i]
-    lines.append("")
-    lines.append(f"    # 加载 {vs2}[i] 到 {source_rhs_fpr}")
-    lines.append(f"    li      {csr_addr_reg}, {vs2_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {load_instr:<7} {source_rhs_fpr}, 0({addr_reg})")
-
-    # 加载 vs1[i]
-    lines.append("")
-    lines.append(f"    # 加载 {vs1}[i] 到 {source_lhs_fpr}")
-    lines.append(f"    li      {csr_addr_reg}, {vs1_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {load_instr:<7} {source_lhs_fpr}, 0({addr_reg})")
-
-    # 加载 vd[i]
-    lines.append("")
-    lines.append(f"    # 加载 {vd}[i] 到 {accum_value_fpr}")
-    lines.append(f"    li      {csr_addr_reg}, {vd_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {load_instr:<7} {accum_value_fpr}, 0({addr_reg})")
-
-    # fmadd
-    lines.append("")
-    lines.append(
-        f"    {madd_instr:<7} {accum_value_fpr}, {source_rhs_fpr}, {source_lhs_fpr}, {accum_value_fpr}"
-        f"  # {accum_value_fpr} = {source_rhs_fpr} * {source_lhs_fpr} + {accum_value_fpr}"
-    )
-
-    # 存储
-    lines.append("")
-    lines.append(f"    li      {csr_addr_reg}, {vd_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {store_instr:<7} {accum_value_fpr}, 0({addr_reg})")
-
-    lines.append("")
-    if skip_label is not None:
-        lines.append(f"{skip_label}:")
-    lines.append(f"    addi    {vl_reg}, {vl_reg}, -1")
-    lines.append(f"    j       {loop_label}")
-    lines.append("")
-
-    lines.append(f"{loop_label}_end:")
-
+    vl, dst, offset = (temps.alloc_gpr() for _ in range(3))
+    pointers = [temps.alloc_gpr() for _ in sources]
+    value = temps.alloc_fpr()
+    if accumulate:
+        rhs, accum = (temps.alloc_fpr() for _ in range(2))
+    masked = uses_explicit_v0_mask(insn)
+    if masked:
+        mask_shift = temps.alloc_gpr()
+    loop = context.new_label(insn.opcode.replace('.', '_'))
+    lines = [f"    # {insn.opcode} {insn.op_str}"]
+    _emit_load_vl_from_csr(lines, vl, dst)
+    lines.extend((f"    beqz    {vl}, {loop}_end", f"    mv      {offset}, {vl}"))
+    _emit_element_shift(lines, size, shift_reg=offset)
+    for pointer, register in [(dst, vd), *zip(pointers, sources)]:
+        lines.extend((f"    li      {pointer}, {layout.get_offset(register)}",
+                      f"    add     {pointer}, t6, {pointer}",
+                      f"    add     {pointer}, {pointer}, {offset}"))
+    lines.extend((f"{loop}:", f"    addi    {vl}, {vl}, -1"))
+    for pointer in (dst, *pointers):
+        lines.append(f"    addi    {pointer}, {pointer}, {-size}")
+    skip = (_maybe_emit_mask_skip_guard(lines, insn, context.new_label, vl, offset, mask_shift,
+                                       "float_mask_skip") if masked else None)
+    lines.append(f"    {load:<7} {value}, 0({pointers[0]})")
+    if accumulate:
+        lines.extend((f"    {load:<7} {rhs}, 0({pointers[1]})", f"    {load:<7} {accum}, 0({dst})",
+                      f"    {_get_float_instr('madd', state.sew):<7} {accum}, {rhs}, {value}, {accum}"))
+    else:
+        lines.append(f"    {_get_float_instr('mul', state.sew):<7} {value}, {value}, {operand}")
+    lines.append(f"    {store:<7} {accum if accumulate else value}, 0({dst})")
+    if skip:
+        lines.append(f"{skip}:")
+    lines.extend((f"    bnez    {vl}, {loop}", f"{loop}_end:"))
     return lines
 
 
@@ -984,102 +912,6 @@ def _build_vfmv_f_s_lines(context) -> list[str]:
 
 
 # ============================================================================
-# vfmul.vf 指令翻译
-# ============================================================================
-
-def _build_vfmul_vf_lines(context) -> list[str]:
-    """
-    翻译 vfmul.vf 指令 (向量-标量浮点乘法)
-
-    格式: vfmul.vf vd, vs2, rs1, vm
-    语义: vd[i] = vs2[i] * rs1
-    """
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    lines = []
-    operands = insn.operands
-
-    if len(operands) < 3:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = operands[0]
-    vs2 = operands[1]
-    rs1 = operands[2]
-
-    temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
-    csr_addr_reg = temps.alloc_gpr()
-    element_offset_reg = temps.alloc_gpr()
-    addr_reg = temps.alloc_gpr()
-    source_value_fpr = temps.alloc_fpr()
-    result_value_fpr = temps.alloc_fpr()
-
-    vd_offset = allocator.get_offset(vd)
-    vs2_offset = allocator.get_offset(vs2)
-
-    element_size = state.sew // 8
-    load_instr = _get_float_instr('load', state.sew)
-    store_instr = _get_float_instr('store', state.sew)
-    mul_instr = _get_float_instr('mul', state.sew)
-
-    lines.append(f"# vfmul.vf {vd}, {vs2}, {rs1}")
-    lines.append(f"# Semantic: {vd}[i] = {vs2}[i] * {rs1}")
-    lines.append(f"# SEW = {state.sew}-bit, vl 从 CSR 动态读取")
-    lines.append("")
-
-    _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
-    lines.append("")
-
-    loop_label = new_label("vfmul_vf")
-    lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
-    lines.append("")
-
-    lines.append("    # 计算元素索引和偏移")
-    lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
-    skip_label = _maybe_emit_mask_skip_guard(
-        lines=lines,
-        insn=insn,
-        new_label=new_label,
-        element_index_reg=element_offset_reg,
-        mask_chunk_reg=addr_reg,
-        shift_reg=csr_addr_reg,
-        label_prefix="vfmul_vf_mask_skip",
-    )
-    _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
-
-    lines.append("")
-    lines.append(f"    # 加载 {vs2}[i] 到 {source_value_fpr}")
-    lines.append(f"    li      {csr_addr_reg}, {vs2_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {load_instr:<7} {source_value_fpr}, 0({addr_reg})")
-
-    lines.append("")
-    lines.append(f"    # 执行 {mul_instr}: {result_value_fpr} = {source_value_fpr} * {rs1}")
-    lines.append(f"    {mul_instr:<7} {result_value_fpr}, {source_value_fpr}, {rs1}")
-
-    lines.append("")
-    lines.append(f"    # 存储 {vd}[i]")
-    lines.append(f"    li      {csr_addr_reg}, {vd_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {store_instr:<7} {result_value_fpr}, 0({addr_reg})")
-
-    lines.append("")
-    lines.append("    # 更新循环计数器")
-    if skip_label is not None:
-        lines.append(f"{skip_label}:")
-    lines.append(f"    addi    {vl_reg}, {vl_reg}, -1")
-    lines.append(f"    j       {loop_label}")
-    lines.append("")
-    lines.append(f"{loop_label}_end:")
-
-    return lines
-
-
 # vmv.v.i 指令翻译 (vector immediate move, fill)
 # ============================================================================
 
@@ -1388,104 +1220,6 @@ def _build_vfredusum_vs_lines(context) -> list[str]:
 
 
 # ============================================================================
-# vadd.vi 指令翻译 (整数向量-立即数加法)
-# ============================================================================
-
-def _build_vadd_vi_lines(context) -> list[str]:
-    """
-    翻译 vadd.vi 指令 (整数向量-立即数加法)
-
-    格式: vadd.vi vd, vs2, imm
-    语义: vd[i] = vs2[i] + imm
-
-    翻译为标量循环:
-        for i in range(vl):  # vl 从 CSR 动态读取
-            temp = load vs2[i]
-            temp = temp + imm
-            store vd[i] = temp
-    :return: 生成的汇编代码行列表
-    """
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    lines = []
-
-    operands = insn.operands
-    if len(operands) < 3:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = operands[0]
-    vs2 = operands[1]
-    imm_str = operands[2]
-
-    # 解析立即数
-    try:
-        imm_val = parse_integer_literal(imm_str)
-    except ValueError:
-        raise InstructionValidationError(insn, f"Invalid immediate for {insn.opcode}: {insn.op_str}")
-
-    vd_offset = allocator.get_offset(vd)
-    vs2_offset = allocator.get_offset(vs2)
-
-    sew = state.sew
-    element_size = sew // 8
-    load_instr = _get_int_instr(sew, 'load')
-    store_instr = _get_int_instr(sew, 'store')
-    # 标量立即数加法: sew=32 使用 addiw, 其它使用 addi (vadd.vi imm 仅 5-bit, 安全)
-    addi_instr = {8: 'addi', 16: 'addi', 32: 'addiw', 64: 'addi'}[sew]
-
-    temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
-    csr_addr_reg = temps.alloc_gpr()
-    element_offset_reg = temps.alloc_gpr()
-    addr_reg = temps.alloc_gpr()
-    rhs_value_reg = temps.alloc_gpr()
-
-    lines.append(f"    # {insn.opcode}: {vd}[i] = {vs2}[i] + {imm_val}")
-
-    _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
-
-    loop_label = new_label("vadd_vi")
-    lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
-
-    # 计算元素偏移
-    lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
-    skip_label = _maybe_emit_mask_skip_guard(
-        lines=lines, insn=insn, new_label=new_label,
-        element_index_reg=element_offset_reg,
-        mask_chunk_reg=addr_reg, shift_reg=csr_addr_reg,
-        label_prefix="vadd_vi_mask_skip",
-    )
-    _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
-
-    # 加载 vs2[i]
-    lines.append(f"    li      {csr_addr_reg}, {vs2_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {load_instr:<7} {rhs_value_reg}, 0({addr_reg})")
-
-    # 加立即数 (使用 addi/addiw 直接编码, 无需 imm_reg)
-    lines.append(f"    {addi_instr:<7} {rhs_value_reg}, {rhs_value_reg}, {imm_val}")
-
-    # 存储结果
-    lines.append(f"    li      {csr_addr_reg}, {vd_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {store_instr:<7} {rhs_value_reg}, 0({addr_reg})")
-
-    if skip_label is not None:
-        lines.append(f"{skip_label}:")
-    lines.append(f"    addi    {vl_reg}, {vl_reg}, -1")
-    lines.append(f"    j       {loop_label}")
-
-    lines.append(f"{loop_label}_end:")
-
-    return lines
-
-
-# ============================================================================
 # vadd.vx 指令翻译 (整数向量-标量加法)
 # ============================================================================
 
@@ -1765,18 +1499,6 @@ def _build_vfncvt_f_xu_w_lines(context) -> list[str]:
     return lines
 
 
-def _emit_element_address(
-    lines: List[str], offset: int, index: str, size: int, address: str, scratch: str
-) -> None:
-    lines.append(f"    mv      {scratch}, {index}")
-    _emit_element_shift(lines, size, shift_reg=scratch)
-    lines.extend((
-        f"    li      {address}, {offset}",
-        f"    add     {address}, t6, {address}",
-        f"    add     {address}, {address}, {scratch}",
-    ))
-
-
 def _integer_immediate(operand: str, *, unsigned: bool = False) -> int:
     value = parse_integer_literal(operand)
     low, high = (0, 31) if unsigned else (-16, 15)
@@ -1804,31 +1526,136 @@ def _build_integer_lines(context) -> list[str]:
 
     immediate = None
     if op.endswith(".vi"):
-        immediate = _integer_immediate(operands[2], unsigned=op != "vand.vi")
+        immediate = _integer_immediate(operands[2], unsigned=op in ("vsll.vi", "vsrl.vi"))
     scalar = operands[1] if op == "vmacc.vx" else operands[2] if op.endswith(".vx") else None
     unsigned_load = op in ("vsrl.vi", "vsrl.vx", "vzext.vf2")
     load = ({8: "lbu", 16: "lhu", 32: "lwu", 64: "ld"}[source_sew]
             if unsigned_load else _get_int_instr(source_sew, "load"))
     store = _get_int_instr(destination_sew, "store")
     temps = context.temp_register_allocator
-    vl, index, scratch, address, value, rhs = (temps.alloc_gpr() for _ in range(6))
-    lines = [f"    # {op} {insn.op_str}"]
-    _emit_load_vl_from_csr(lines, vl, address)
-    loop = context.new_label(op.replace('.', '_'))
-    # Forward traversal preserves narrow sources in the high part of a legal
-    # overlapping widening destination. Read both sources before writing vd.
-    lines.extend((f"    li      {index}, 0", f"{loop}:", f"    bgeu    {index}, {vl}, {loop}_end"))
-    skip = _maybe_emit_mask_skip_guard(
-        lines, insn, context.new_label, index, address, scratch, "integer_mask_skip"
-    )
-    _emit_element_address(lines, layout.get_offset(source), index, source_sew // 8, address, scratch)
-    lines.append(f"    {load:<7} {value}, 0({address})")
+    vl, src = temps.alloc_gpr(), temps.alloc_gpr()
+    dst = src if source == operands[0] and source_sew == destination_sew else temps.alloc_gpr()
+    value, rhs = temps.alloc_gpr(), temps.alloc_gpr()
+    rhs_ptr = None
     if vector_rhs:
-        _emit_element_address(lines, layout.get_offset(operands[2]), index, source_sew // 8, address, scratch)
-        lines.append(f"    {load:<7} {rhs}, 0({address})")
+        rhs_ptr = (src if operands[2] == source else
+                   dst if operands[2] == operands[0] and source_sew == destination_sew else
+                   temps.alloc_gpr())
+    masked = uses_explicit_v0_mask(insn)
+    if masked:
+        index, mask, scratch, mask_ptr = (temps.alloc_gpr() for _ in range(4))
+    lines = [f"    # {op} {insn.op_str}"]
+    _emit_load_vl_from_csr(lines, vl, dst)
+    loop = context.new_label(op.replace('.', '_'))
+    lines.append(f"    beqz    {vl}, {loop}_end")
+    pointers = [(src, source, source_sew // 8)]
+    if dst != src:
+        pointers.append((dst, operands[0], destination_sew // 8))
+    if rhs_ptr and rhs_ptr not in (src, dst):
+        pointers.append((rhs_ptr, operands[2], source_sew // 8))
+    for pointer, register, _ in pointers:
+        lines.extend((f"    li      {pointer}, {layout.get_offset(register)}",
+                      f"    add     {pointer}, t6, {pointer}"))
+    if masked:
+        lines.append(f"    add     {mask_ptr}, t6, zero")
+    if not masked and op in ("vmacc.vx", "vwmacc.vv"):
+        unroll = 8
+        value_next, rhs_next = (temps.alloc_gpr() for _ in range(2))
+        lines.extend((f"    li      {rhs}, {unroll}",
+                      f"    bltu    {vl}, {rhs}, {loop}_remainder",
+                      f"{loop}_unrolled:"))
+        # Keep widening traversal forward and read each pair before storing it.
+        for first in range(0, unroll, 2):
+            for lane, product in ((first, value), (first + 1, value_next)):
+                lines.append(f"    {load:<7} {product}, {lane * source_sew // 8}({src})")
+            if rhs_ptr:
+                for lane, factor in ((first, rhs), (first + 1, rhs_next)):
+                    lines.append(f"    {load:<7} {factor}, {lane * source_sew // 8}({rhs_ptr})")
+            lines.extend((f"    mul     {value}, {value}, {scalar if scalar else rhs}",
+                          f"    mul     {value_next}, {value_next}, {scalar if scalar else rhs_next}"))
+            for lane, accum in ((first, rhs), (first + 1, rhs_next)):
+                lines.append(f"    {_get_int_instr(destination_sew, 'load'):<7} {accum}, {lane * destination_sew // 8}({dst})")
+            lines.extend((f"    add     {value}, {value}, {rhs}",
+                          f"    add     {value_next}, {value_next}, {rhs_next}"))
+            for lane, product in ((first, value), (first + 1, value_next)):
+                lines.append(f"    {store:<7} {product}, {lane * destination_sew // 8}({dst})")
+        for pointer, _, size in pointers:
+            lines.append(f"    addi    {pointer}, {pointer}, {unroll * size}")
+        lines.extend((f"    addi    {vl}, {vl}, {-unroll}", f"    li      {rhs}, {unroll}",
+                      f"    bgeu    {vl}, {rhs}, {loop}_unrolled",
+                      f"{loop}_remainder:", f"    beqz    {vl}, {loop}_end"))
+    if not masked and sew < 64 and op in ("vand.vi", "vor.vv", "vsll.vi", "vsrl.vi", "vsrl.vx"):
+        # State slots are aligned; lane masks prevent shifts crossing elements.
+        # The scalar remainder touches only active bytes when vl is not a word.
+        lanes = 64 // sew
+        lines.extend((f"    li      {rhs}, {lanes}",
+                      f"    bltu    {vl}, {rhs}, {loop}_remainder"))
+        if op != "vor.vv":
+            word_mask = temps.alloc_gpr()
+            lane_mask = (1 << sew) - 1
+            shift = immediate & (sew - 1) if immediate is not None else None
+            if op == "vsrl.vx":
+                repeat = sum(1 << bit for bit in range(0, 64, sew))
+                lines.extend((f"    andi    {rhs}, {scalar}, {sew - 1}",
+                              f"    li      {word_mask}, {lane_mask}",
+                              f"    srl     {word_mask}, {word_mask}, {rhs}",
+                              f"    li      {value}, {repeat}",
+                              f"    mul     {word_mask}, {word_mask}, {value}"))
+            elif op == "vand.vi":
+                lane_mask &= immediate
+            elif op == "vsrl.vi":
+                lane_mask >>= shift
+            else:
+                lane_mask = (lane_mask << shift) & lane_mask
+            if op != "vsrl.vx":
+                mask_value = sum(lane_mask << bit for bit in range(0, 64, sew))
+                lines.append(f"    li      {word_mask}, {mask_value}")
+        lines.extend((f"{loop}_word:", f"    ld      {value}, 0({src})"))
+        if op == "vor.vv":
+            lines.extend((f"    ld      {rhs}, 0({rhs_ptr})",
+                          f"    or      {value}, {value}, {rhs}"))
+        else:
+            if op == "vsrl.vx":
+                lines.extend((f"    andi    {rhs}, {scalar}, {sew - 1}",
+                              f"    srl     {value}, {value}, {rhs}"))
+            elif op != "vand.vi":
+                shift_op = "slli" if op == "vsll.vi" else "srli"
+                lines.append(f"    {shift_op:<7} {value}, {value}, {shift}")
+            lines.append(f"    and     {value}, {value}, {word_mask}")
+        lines.append(f"    sd      {value}, 0({dst})")
+        for pointer, _, _ in pointers:
+            lines.append(f"    addi    {pointer}, {pointer}, 8")
+        lines.extend((f"    addi    {vl}, {vl}, {-lanes}",
+                      f"    li      {rhs}, {lanes}",
+                      f"    bgeu    {vl}, {rhs}, {loop}_word", f"{loop}_remainder:",
+                      f"    beqz    {vl}, {loop}_end"))
+    # Forward traversal preserves legal overlapping widening sources.
+    if masked:
+        lines.extend((f"{loop}_mask_chunk:", f"    li      {scratch}, 64",
+                      f"    mv      {index}, {vl}",
+                      f"    bleu    {vl}, {scratch}, {loop}_mask_length",
+                      f"    li      {index}, 64", f"{loop}_mask_length:",
+                      f"    sub     {vl}, {vl}, {index}", f"    ld      {mask}, 0({mask_ptr})",
+                      f"    addi    {mask_ptr}, {mask_ptr}, 8"))
+    lines.append(f"{loop}:")
+    branchless_add = masked and op == "vadd.vi"
+    skip = context.new_label("integer_mask_skip") if masked and not branchless_add else None
+    if masked:
+        # Masked data destinations cannot overlap v0, so a loaded mask word
+        # remains valid throughout this source instruction.
+        lines.append(f"    andi    {scratch}, {mask}, 1")
+        if branchless_add:
+            lines.append(f"    neg     {scratch}, {scratch}")
+        else:
+            lines.append(f"    beqz    {scratch}, {skip}")
+    lines.append(f"    {load:<7} {value}, 0({src})")
+    if rhs_ptr:
+        lines.append(f"    {load:<7} {rhs}, 0({rhs_ptr})")
 
     if op == "vand.vi":
         lines.append(f"    andi    {value}, {value}, {immediate}")
+    elif op == "vadd.vi":
+        lines.append(f"    addi    {value}, {value}, {immediate}")
     elif op == "vor.vv":
         lines.append(f"    or      {value}, {value}, {rhs}")
     elif op in ("vsll.vi", "vsrl.vi"):
@@ -1841,58 +1668,90 @@ def _build_integer_lines(context) -> list[str]:
     elif op in ("vmacc.vx", "vwmacc.vv"):
         lines.append(f"    mul     {value}, {value}, {scalar if scalar else rhs}")
 
-    _emit_element_address(lines, layout.get_offset(operands[0]), index, destination_sew // 8, address, scratch)
     if op in ("vmacc.vx", "vwmacc.vv"):
         lines.extend((
-            f"    {_get_int_instr(destination_sew, 'load'):<7} {rhs}, 0({address})",
+            f"    {_get_int_instr(destination_sew, 'load'):<7} {rhs}, 0({dst})",
             f"    add     {value}, {value}, {rhs}",
         ))
-    lines.append(f"    {store:<7} {value}, 0({address})")
+    if branchless_add:
+        # Integer add cannot raise floating exceptions; selecting old vd also
+        # preserves masked-off elements when vd and vs2 are different groups.
+        lines.extend((f"    {_get_int_instr(destination_sew, 'load'):<7} {rhs}, 0({dst})",
+                      f"    xor     {value}, {value}, {rhs}",
+                      f"    and     {value}, {value}, {scratch}",
+                      f"    xor     {value}, {value}, {rhs}"))
+    lines.append(f"    {store:<7} {value}, 0({dst})")
     if skip:
         lines.append(f"{skip}:")
-    lines.extend((f"    addi    {index}, {index}, 1", f"    j       {loop}", f"{loop}_end:"))
+    if masked:
+        lines.extend((f"    srli    {mask}, {mask}, 1", f"    addi    {index}, {index}, -1"))
+    for pointer, _, size in pointers:
+        lines.append(f"    addi    {pointer}, {pointer}, {size}")
+    if masked:
+        lines.extend((f"    bnez    {index}, {loop}",
+                      f"    bnez    {vl}, {loop}_mask_chunk", f"{loop}_end:"))
+    else:
+        lines.extend((f"    addi    {vl}, {vl}, -1", f"    bnez    {vl}, {loop}", f"{loop}_end:"))
     return lines
 
 
 def _build_vmseq_vi_lines(context) -> list[str]:
-    """Write individual mask bits without disturbing adjacent or tail bits."""
+    """Accumulate one mask byte before writing it, preserving inactive bits."""
     insn, state, layout = context.instruction, context.state, context.layout
     vd, vs2, immediate = insn.operands[:3]
     immediate = _integer_immediate(immediate)
     _validate_vector_groups(context, 1, ((vs2, state.sew),))
     temps = context.temp_register_allocator
-    vl, index, scratch, address, value, bit, old = (temps.alloc_gpr() for _ in range(7))
-    lines = [f"    # {insn.opcode} {insn.op_str}"]
-    _emit_load_vl_from_csr(lines, vl, address)
+    vl, src, dst, value, result, bit, scratch = (temps.alloc_gpr() for _ in range(7))
+    masked = uses_explicit_v0_mask(insn)
+    if masked:
+        mask_address, enabled = (temps.alloc_gpr() for _ in range(2))
+    size = state.sew // 8
+    load = _get_int_instr(state.sew, 'load')
     loop = context.new_label("vmseq_vi")
-    # Forward traversal also permits the mask destination to overlap the low
-    # part of vs2: an updated mask byte can only cover source elements read.
-    lines.extend((f"    li      {index}, 0", f"{loop}:", f"    bgeu    {index}, {vl}, {loop}_end"))
-    skip = _maybe_emit_mask_skip_guard(
-        lines, insn, context.new_label, index, address, scratch, "compare_mask_skip"
-    )
-    _emit_element_address(lines, layout.get_offset(vs2), index, state.sew // 8, address, scratch)
-    lines.extend((
-        f"    {_get_int_instr(state.sew, 'load'):<7} {value}, 0({address})",
-        f"    addi    {value}, {value}, {-immediate}",
-        f"    seqz    {value}, {value}",
-        f"    andi    {scratch}, {index}, 7",
-        f"    li      {bit}, 1",
-        f"    sll     {bit}, {bit}, {scratch}",
-        f"    sll     {value}, {value}, {scratch}",
-        f"    srli    {scratch}, {index}, 3",
-        f"    li      {address}, {layout.get_offset(vd)}",
-        f"    add     {address}, t6, {address}",
-        f"    add     {address}, {address}, {scratch}",
-        f"    lbu     {old}, 0({address})",
-        f"    not     {bit}, {bit}",
-        f"    and     {old}, {old}, {bit}",
-        f"    or      {old}, {old}, {value}",
-        f"    sb      {old}, 0({address})",
-    ))
-    if skip:
-        lines.append(f"{skip}:")
-    lines.extend((f"    addi    {index}, {index}, 1", f"    j       {loop}", f"{loop}_end:"))
+    lines = [f"    # {insn.opcode} {insn.op_str}"]
+    _emit_load_vl_from_csr(lines, vl, dst)
+    lines.extend((f"    beqz    {vl}, {loop}_end",
+                  f"    li      {src}, {layout.get_offset(vs2)}", f"    add     {src}, t6, {src}",
+                  f"    li      {dst}, {layout.get_offset(vd)}", f"    add     {dst}, t6, {dst}"))
+    if masked:
+        lines.append(f"    mv      {mask_address}, t6")
+    lines.extend((f"    li      {scratch}, 8", f"    bltu    {vl}, {scratch}, {loop}_tail",
+                  f"{loop}:", f"    li      {result}, 0"))
+    # All eight sources are read before the byte store, including when vd or
+    # the input mask overlaps vs2. Only internal state loads are speculated.
+    for lane in range(8):
+        lines.extend((f"    {load:<7} {value}, {lane * size}({src})",
+                      f"    addi    {value}, {value}, {-immediate}",
+                      f"    seqz    {value}, {value}"))
+        if lane:
+            lines.append(f"    slli    {value}, {value}, {lane}")
+        lines.append(f"    or      {result}, {result}, {value}")
+    if masked:
+        lines.extend((f"    lbu     {enabled}, 0({mask_address})",
+                      f"    lbu     {scratch}, 0({dst})",
+                      f"    and     {result}, {result}, {enabled}",
+                      f"    not     {enabled}, {enabled}",
+                      f"    and     {scratch}, {scratch}, {enabled}",
+                      f"    or      {result}, {result}, {scratch}",
+                      f"    addi    {mask_address}, {mask_address}, 1"))
+    lines.extend((f"    sb      {result}, 0({dst})",
+                  f"    addi    {src}, {src}, {8 * size}", f"    addi    {dst}, {dst}, 1",
+                  f"    addi    {vl}, {vl}, -8", f"    li      {scratch}, 8",
+                  f"    bgeu    {vl}, {scratch}, {loop}", f"{loop}_tail:",
+                  f"    beqz    {vl}, {loop}_end", f"    lbu     {result}, 0({dst})",
+                  f"    li      {bit}, 1"))
+    if masked:
+        lines.append(f"    lbu     {enabled}, 0({mask_address})")
+    lines.extend((f"{loop}_bit:", f"    {load:<7} {value}, 0({src})",
+                  f"    addi    {value}, {value}, {-immediate}",
+                  f"    seqz    {value}, {value}", f"    neg     {value}, {value}"))
+    lines.append(f"    and     {scratch}, {bit}, {enabled}" if masked else f"    mv      {scratch}, {bit}")
+    lines.extend((f"    and     {value}, {value}, {scratch}", f"    not     {scratch}, {scratch}",
+                  f"    and     {result}, {result}, {scratch}", f"    or      {result}, {result}, {value}",
+                  f"    slli    {bit}, {bit}, 1", f"    addi    {src}, {src}, {size}",
+                  f"    addi    {vl}, {vl}, -1", f"    bnez    {vl}, {loop}_bit",
+                  f"    sb      {result}, 0({dst})", f"{loop}_end:"))
     return lines
 
 
@@ -1954,37 +1813,46 @@ def _build_float_conversion_lines(context) -> list[str]:
     vd, vs2 = insn.operands[:2]
     _validate_vector_groups(context, destination_sew, ((vs2, state.sew),))
     temps = context.temp_register_allocator
-    vl, index, scratch, address, value = (temps.alloc_gpr() for _ in range(5))
+    vl, src, dst, value = (temps.alloc_gpr() for _ in range(4))
+    masked = uses_explicit_v0_mask(insn)
+    if masked:
+        index, mask, scratch = (temps.alloc_gpr() for _ in range(3))
     half = widening and state.sew == 16
     if half:
         sign, exponent, fraction = (temps.alloc_gpr() for _ in range(3))
     else:
         fp = temps.alloc_fpr()
     lines = [f"    # {insn.opcode} {insn.op_str}"]
-    _emit_load_vl_from_csr(lines, vl, address)
+    _emit_load_vl_from_csr(lines, vl, dst)
     loop = context.new_label("float_convert")
-    lines.extend((f"    li      {index}, 0", f"{loop}:", f"    bgeu    {index}, {vl}, {loop}_end"))
-    skip = _maybe_emit_mask_skip_guard(
-        lines, insn, context.new_label, index, address, scratch, "convert_mask_skip"
-    )
-    _emit_element_address(lines, layout.get_offset(vs2), index, state.sew // 8, address, scratch)
+    lines.append(f"    beqz    {vl}, {loop}_end")
+    for pointer, register in ((src, vs2), (dst, vd)):
+        lines.extend((f"    li      {pointer}, {layout.get_offset(register)}",
+                      f"    add     {pointer}, t6, {pointer}"))
+    if masked:
+        lines.append(f"    li      {index}, 0")
+    lines.append(f"{loop}:")
+    skip = (_maybe_emit_mask_skip_guard(lines, insn, context.new_label, index, mask, scratch,
+                                       "convert_mask_skip") if masked else None)
     if half:
-        lines.append(f"    lhu     {value}, 0({address})")
+        lines.append(f"    lhu     {value}, 0({src})")
         _emit_fp16_to_fp32(lines, context.new_label, value, sign, exponent, fraction)
     elif widening:
-        lines.extend((f"    flw     {fp}, 0({address})", f"    fcvt.d.s {fp}, {fp}"))
+        lines.extend((f"    flw     {fp}, 0({src})", f"    fcvt.d.s {fp}, {fp}"))
     else:
         conversion = "fcvt.s.w" if state.sew == 32 else "fcvt.d.l"
         lines.extend((
-            f"    {_get_int_instr(state.sew, 'load'):<7} {value}, 0({address})",
+            f"    {_get_int_instr(state.sew, 'load'):<7} {value}, 0({src})",
             f"    {conversion} {fp}, {value}",
         ))
-    _emit_element_address(lines, layout.get_offset(vd), index, destination_sew // 8, address, scratch)
     if half:
-        lines.append(f"    sw      {value}, 0({address})")
+        lines.append(f"    sw      {value}, 0({dst})")
     else:
-        lines.append(f"    {_get_float_instr('store', destination_sew):<7} {fp}, 0({address})")
+        lines.append(f"    {_get_float_instr('store', destination_sew):<7} {fp}, 0({dst})")
     if skip:
         lines.append(f"{skip}:")
-    lines.extend((f"    addi    {index}, {index}, 1", f"    j       {loop}", f"{loop}_end:"))
+        lines.append(f"    addi    {index}, {index}, 1")
+    lines.extend((f"    addi    {src}, {src}, {state.sew // 8}",
+                  f"    addi    {dst}, {dst}, {destination_sew // 8}",
+                  f"    addi    {vl}, {vl}, -1", f"    bnez    {vl}, {loop}", f"{loop}_end:"))
     return lines
