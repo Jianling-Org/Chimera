@@ -301,6 +301,7 @@ def build_scalar_registry() -> HandlerRegistry:
         ("vsrl.vx", "vd, vs2, rs1", ("vd", "vs2", "rs1"), 3, arithmetic._build_integer_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "logical-shift", "exact-integer"),
         ("vsub.vx", "vd, vs2, rs1", ("vd", "vs2", "rs1"), 3, arithmetic._build_integer_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
         ("vmacc.vx", "vd, rs1, vs2", ("vd", "rs1", "vs2"), 3, arithmetic._build_integer_lines, _ALL_SEWS, True, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
+        ("vmacc.vv", "vd, vs1, vs2", ("vd", "vs1", "vs2"), 3, arithmetic._build_integer_lines, _ALL_SEWS, True, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
         ("vwmacc.vv", "wide vd, narrow vs1, narrow vs2", ("wide-vd", "narrow-vs1", "narrow-vs2"), 3, arithmetic._build_integer_lines, frozenset({8, 16, 32}), True, False, MaskPolicy.V0_ONLY, "signed-widen-multiply", "exact-integer"),
         ("vzext.vf2", "vd, half-width vs2", ("vd", "narrow-vs2"), 2, arithmetic._build_integer_lines, frozenset({16, 32, 64}), False, False, MaskPolicy.V0_ONLY, "zero-extension", "exact-integer"),
         ("vmseq.vi", "mask vd, vs2, simm5", ("mask-vd", "vs2", "simm5"), 3, arithmetic._build_vmseq_vi_lines, _ALL_SEWS, True, False, MaskPolicy.V0_ONLY, "equality-compare", "exact-integer"),
@@ -537,7 +538,8 @@ def _register_extended_data_specs(registry: HandlerRegistry) -> None:
     add("vloxseg3ei16.v", ("tuple-vd", "base", "index-vs2"),
         partial(memory._build_indexed_load_lines, index_eew=16, fields=3), category="memory-load")
     for prefix, eew, fields in (
-        ("vsseg", 32, 4), ("vsseg", 64, 4), ("vlseg", 8, 3), ("vlseg", 16, 4), ("vlseg", 16, 8),
+        ("vsseg", 8, 3), ("vsseg", 32, 4), ("vsseg", 64, 4),
+        ("vlseg", 8, 3), ("vlseg", 8, 4), ("vlseg", 16, 4), ("vlseg", 16, 8),
         ("vlsseg", 8, 4), ("vlsseg", 8, 6), ("vlsseg", 8, 8),
         ("vssseg", 8, 2), ("vssseg", 8, 4), ("vssseg", 8, 6),
     ):

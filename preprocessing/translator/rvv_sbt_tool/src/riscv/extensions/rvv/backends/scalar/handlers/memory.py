@@ -882,6 +882,7 @@ def _build_segment_lines(context, *, eew: int, fields: int, is_strided: bool, is
     lines.append(f"    beqz    {remaining}, {done}")
     lines.append(f"    mv      {src}, {rs1}")
     lines.extend(StateAccessEmitter.emit_address(dst, "t6", offsets[0]).splitlines())
+
     def emit_lane(lane: int) -> list[str]:
         active = []
         for field, offset in enumerate(offsets):
@@ -894,7 +895,17 @@ def _build_segment_lines(context, *, eew: int, fields: int, is_strided: bool, is
             ])
         return active
 
-    if fields == 3 and rs2 is None:
+    if rs2 is None and eew == 8 and fields == 4 and not is_store and mask_offset is None:
+        # The compact byte loop uses the vector pointer as its end test.
+        loop = context.new_label("vlseg4e8_v")
+        lines.extend([
+            f"    add     {remaining}, {dst}, {remaining}",
+            f"{loop}:", *emit_lane(0),
+            f"    addi    {src}, {src}, 4",
+            f"    addi    {dst}, {dst}, 1",
+            f"    bne     {dst}, {remaining}, {loop}",
+        ])
+    elif fields == 3 and rs2 is None:
         lines.extend(_emit_lane_loop(
             context, remaining, ((src, fields * size), (dst, size)), emit_lane, scratch=value,
         ))

@@ -1,8 +1,8 @@
 {
   "registries": {
     "scalar": {
-      "count": 175,
-      "sha256": "107c27fd1688da4193c1f20ce7e5377834bc0e242bd1ff76dfd3333fcd9151c5"
+      "count": 178,
+      "sha256": "4270e6cc4eed0b79084fd5e3cbdddd518ce2c3daa210d980402d5b45252bdbfa"
     },
     "rvv256-wide": {
       "count": 199,

@@ -1780,7 +1780,8 @@ def _build_integer_lines(context) -> list[str]:
     if source_sew not in SUPPORTED_INT_SEW or destination_sew not in SUPPORTED_INT_SEW:
         raise ValueError(f"{op} does not support SEW={sew}")
     source = operands[2] if op == "vmacc.vx" else operands[1]
-    vector_rhs = op in ("vor.vv", "vwmacc.vv")
+    accumulate = op in ("vmacc.vx", "vmacc.vv", "vwmacc.vv")
+    vector_rhs = op in ("vor.vv", "vmacc.vv", "vwmacc.vv")
     sources = [(source, source_sew)]
     if vector_rhs:
         sources.append((operands[2], source_sew))
@@ -1820,7 +1821,7 @@ def _build_integer_lines(context) -> list[str]:
                       f"    add     {pointer}, t6, {pointer}"))
     if masked:
         lines.append(f"    add     {mask_ptr}, t6, zero")
-    if not masked and op in ("vmacc.vx", "vwmacc.vv"):
+    if not masked and accumulate:
         unroll = 8
         value_next, rhs_next = (temps.alloc_gpr() for _ in range(2))
         lines.extend((f"    li      {rhs}, {unroll}",
@@ -1927,10 +1928,10 @@ def _build_integer_lines(context) -> list[str]:
         lines.extend((f"    andi    {rhs}, {scalar}, {sew - 1}", f"    srl     {value}, {value}, {rhs}"))
     elif op == "vsub.vx":
         lines.append(f"    sub     {value}, {value}, {scalar}")
-    elif op in ("vmacc.vx", "vwmacc.vv"):
+    elif accumulate:
         lines.append(f"    mul     {value}, {value}, {scalar if scalar else rhs}")
 
-    if op in ("vmacc.vx", "vwmacc.vv"):
+    if accumulate:
         lines.extend((
             f"    {_get_int_instr(destination_sew, 'load'):<7} {rhs}, 0({dst})",
             f"    add     {value}, {value}, {rhs}",

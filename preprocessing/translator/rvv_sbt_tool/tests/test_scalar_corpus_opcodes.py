@@ -33,6 +33,7 @@ vmandn.mm vs8r.v vl8re32.v vsseg4e64.v vfmadd.vf vfwadd.wv vfwredosum.vs
 vand.vx vfsub.vf vfwredusum.vs vfadd.vf vfdiv.vv vfcvt.x.f.v vfredmin.vs
 vl1re16.v vfmin.vv vwredsum.vs vslidedown.vi vfmax.vv vfredmax.vs
 vluxei16.v vluxei32.v vmsltu.vv
+vlseg4e8.v vmacc.vv vsseg3e8.v
 """.split()
 
 _FIXED = {"vnclipu.wi", "vnclip.wi", "vnclipu.wx", "vssra.vi", "vaaddu.vv", "vsaddu.vx", "vssubu.vx"}
@@ -80,6 +81,9 @@ def _cases():
         ("vfmsac.vv v8, v8, v24, v0.t", 32, 8),
         ("vfwadd.wv v8, v8, v16", 32, 4),
         ("vfncvt.f.f.w v8, v8, v0.t", 32, 4),
+        ("vmacc.vv v8, v8, v16, v0.t", 32, 2),
+        ("vlseg4e8.v v8, (t6), v0.t", 8, 2),
+        ("vsseg3e8.v v10, (t6), v0.t", 8, 0.5),
     )
 
 
