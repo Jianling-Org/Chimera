@@ -2,11 +2,69 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import List
 from riscv.frontend.model import RVInstruction
 from riscv.extensions.rvv.instruction import uses_explicit_v0_mask
 from riscv.extensions.rvv.analysis.model import LEGAL_LMULS
 from riscv.extensions.rvv.runtime.access import StateAccessEmitter
+from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
+from riscv.frontend.literals import parse_integer_literal
+from riscv.registers import normalize_gpr_name
+
+
+_LOAD = {1: "lb", 2: "lh", 4: "lw", 8: "ld"}
+_LOAD_UNSIGNED = {1: "lbu", 2: "lhu", 4: "lwu", 8: "ld"}
+_STORE = {1: "sb", 2: "sh", 4: "sw", 8: "sd"}
+
+
+def _load_state(register: str, csr: str) -> list[str]:
+    return [
+        *StateAccessEmitter.emit_address(register, "t6", CSR_OFFSETS[csr]).splitlines(),
+        f"    ld      {register}, 0({register})",
+    ]
+
+
+def _scalar_operand(context, register: str, size: int, *, signed: bool) -> tuple[str, list[str]]:
+    scalar = normalize_gpr_name(register)
+    if scalar is None:
+        raise ValueError(f"Expected an integer register, got {register}")
+    if scalar == "zero" or size == 8:
+        return scalar, []
+    narrowed = context.temp_register_allocator.alloc_gpr()
+    shift = 64 - 8 * size
+    return narrowed, [
+        f"    slli    {narrowed}, {scalar}, {shift}",
+        f"    {'srai' if signed else 'srli'}    {narrowed}, {narrowed}, {shift}",
+    ]
+
+
+def _integer_immediate(operand: str, *, unsigned: bool = False) -> int:
+    value = parse_integer_literal(operand)
+    low, high = (0, 31) if unsigned else (-16, 15)
+    if not low <= value <= high:
+        raise ValueError(f"Immediate must be in [{low}, {high}]: {operand}")
+    return value
+
+
+def _lane_addresses(context, operands: tuple[tuple[str, int], ...]):
+    """One advancing pointer per element width, shared across register groups."""
+    offsets = {reg: context.layout.get_offset(reg) for reg, _ in operands}
+    base = min(offsets.values())
+    if max(offsets.values()) - base > 2047:
+        base = 2048
+    pointers = {size: context.temp_register_allocator.alloc_gpr()
+                for size in dict.fromkeys(size for _, size in operands)}
+    setup = [
+        line
+        for pointer in pointers.values()
+        for line in StateAccessEmitter.emit_address(pointer, "t6", base).splitlines()
+    ]
+
+    def address(reg: str, size: int, lane: int = 0) -> str:
+        return f"{offsets[reg] - base + lane * size}({pointers[size]})"
+
+    return setup, tuple((pointer, size) for size, pointer in pointers.items()), address
 
 
 def _vector_group_bounds(context, register: str, eew: int) -> tuple[int, int]:
@@ -56,6 +114,7 @@ def _emit_forward_loop(
     mask_offset: int | None = None,
     mask_start: int = 0,
     scratch: str | None = None,
+    inactive: list[str] | None = None,
 ) -> list[str]:
     """Emit a forward loop entered with nonzero VL and initialized pointers.
 
@@ -102,26 +161,34 @@ def _emit_forward_loop(
         f"{loaded}:",
         f"    addi    {mask_address}, {mask_address}, 8",
         f"    sub     {remaining}, {remaining}, {lanes}",
-        f"    bnez    {mask_bits}, {loop}",
     ])
-    # An empty mask word advances the streams without doing any lane work.
-    for reg, step in steps:
-        distance = lanes
-        if step != 1:
-            distance = scratch
-            if isinstance(step, int):
-                lines.append(f"    slli    {distance}, {lanes}, {step.bit_length() - 1}")
-            else:
-                lines.append(f"    mul     {distance}, {lanes}, {step}")
-        lines.append(f"    add     {reg}, {reg}, {distance}")
+    if inactive is None:
+        # An empty mask word advances the streams without doing any lane work.
+        lines.append(f"    bnez    {mask_bits}, {loop}")
+        for reg, step in steps:
+            distance = lanes
+            if step != 1:
+                distance = scratch
+                if isinstance(step, int):
+                    lines.append(f"    slli    {distance}, {lanes}, {step.bit_length() - 1}")
+                else:
+                    lines.append(f"    mul     {distance}, {lanes}, {step}")
+            lines.append(f"    add     {reg}, {reg}, {distance}")
+        lines.append(f"    j       {next_chunk}")
     lines.extend([
-        f"    j       {next_chunk}",
         f"{loop}:",
         f"    andi    {scratch}, {mask_bits}, 1",
         f"    srli    {mask_bits}, {mask_bits}, 1",
         f"    beqz    {scratch}, {skip}",
         *active,
-        f"{skip}:", *advance,
+    ])
+    if inactive is None:
+        lines.append(f"{skip}:")
+    else:
+        finish_lane = f"{loop}_advance"
+        lines.extend([f"    j       {finish_lane}", f"{skip}:", *inactive, f"{finish_lane}:"])
+    lines.extend([
+        *advance,
         f"    addi    {lanes}, {lanes}, -1",
         f"    bnez    {lanes}, {loop}",
         f"{next_chunk}:",
@@ -143,7 +210,7 @@ def _emit_copy_loop(
     mask_start: int = 0,
 ) -> list[str]:
     """Copy nonzero element counts. Word packing requires aligned, unmasked streams."""
-    load, store = {1: ("lbu", "sb"), 2: ("lhu", "sh"), 4: ("lw", "sw"), 8: ("ld", "sd")}[size]
+    load, store = _LOAD_UNSIGNED[size], _STORE[size]
     lines = []
     if pack_words:
         lanes = 8 // size
@@ -170,6 +237,52 @@ def _emit_copy_loop(
     ))
     if pack_words:
         lines.append(f"{done}:")
+    return lines
+
+
+def _emit_lane_loop(
+    context,
+    remaining: str,
+    steps: tuple[tuple[str, int], ...],
+    emit_lane: Callable[[int], list[str]],
+    *,
+    scratch: str | None = None,
+) -> list[str]:
+    """Unroll the unmasked lanes and load each execution-mask word once."""
+    unroll = 4
+    masked = uses_explicit_v0_mask(context.instruction)
+    if masked or context.state.get_vlmax() < unroll:
+        return _emit_forward_loop(
+            context, remaining, emit_lane(0), steps,
+            mask_offset=context.layout.get_offset("v0") if masked else None, scratch=scratch,
+        )
+
+    loop = context.new_label(context.instruction.opcode.replace(".", "_"))
+    single, tail, tail_loop, end = (f"{loop}_{suffix}" for suffix in ("single", "tail", "tail_loop", "end"))
+    lines = [
+        f"    addi    {remaining}, {remaining}, -1",
+        f"    beqz    {remaining}, {single}",
+        f"    addi    {remaining}, {remaining}, {1 - unroll}",
+        f"    bltz    {remaining}, {tail}",
+        f"{loop}:",
+    ]
+    for lane in range(unroll):
+        lines.extend(emit_lane(lane))
+    lines.extend(f"    addi    {ptr}, {ptr}, {unroll * step}" for ptr, step in steps)
+    lines.extend([
+        f"    addi    {remaining}, {remaining}, {-unroll}",
+        f"    bgez    {remaining}, {loop}",
+        f"{tail}:",
+        f"    andi    {remaining}, {remaining}, {unroll - 1}",
+        f"    beqz    {remaining}, {end}",
+        f"{tail_loop}:", *emit_lane(0),
+        *(f"    addi    {ptr}, {ptr}, {step}" for ptr, step in steps),
+        f"    addi    {remaining}, {remaining}, -1",
+        f"    bnez    {remaining}, {tail_loop}",
+        f"    j       {end}",
+        f"{single}:", *emit_lane(0),
+        f"{end}:",
+    ])
     return lines
 
 

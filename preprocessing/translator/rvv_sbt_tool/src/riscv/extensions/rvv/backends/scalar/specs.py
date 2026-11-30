@@ -20,7 +20,7 @@ from riscv.extensions.rvv.translation.contracts import (
 )
 from collections.abc import Sequence
 from riscv.extensions.rvv.analysis.model import LEGAL_LMULS
-from riscv.extensions.rvv.backends.scalar.handlers import arithmetic, config, memory
+from riscv.extensions.rvv.backends.scalar.handlers import arithmetic, config, integer, mask, memory, permutation
 from riscv.extensions.rvv.translation import vector_csr as csr
 from riscv.extensions.rvv.translation.vstart import apply_vstart_policy
 from riscv.extensions.rvv.translation.specs import (
@@ -43,7 +43,8 @@ class ScalarLowerer:
         try:
             # These builders keep memory writes inside validated vector slots.
             # Guest stores can affect the CSR block and must clear vstart.
-            preserves_zero = builder in (
+            implementation = builder.func if isinstance(builder, partial) else builder
+            preserves_zero = implementation in (
                 arithmetic._build_integer_lines,
                 arithmetic._build_vmseq_vi_lines,
                 arithmetic._build_float_elementwise_lines,
@@ -51,8 +52,25 @@ class ScalarLowerer:
                 arithmetic._build_whole_register_move_lines,
                 arithmetic._build_vfmv_s_f_lines,
                 arithmetic._build_vslideup_vi_lines,
+                arithmetic._build_vfwadd_wv_lines,
+                arithmetic._build_fp_to_narrow_or_integer_lines,
+                arithmetic._build_vfredosum_vs_lines,
+                integer._build_elementwise_lines,
+                integer._build_wide_lines,
+                integer._build_fixed_point_lines,
+                integer._build_reduction_lines,
+                mask._build_compare_lines,
+                mask._build_mask_logic_lines,
+                mask._build_merge_lines,
+                mask._build_popcount_lines,
+                permutation._build_extract_lines,
+                permutation._build_move_lines,
+                permutation._build_slide_one_lines,
+                permutation._build_slide_down_lines,
                 memory._build_whole_register_memory_lines,
                 memory._build_vlm_v_lines,
+                memory._build_narrow_memory_lines,
+                memory._build_indexed_load_lines,
             ) and plan.spec.category != "memory-store"
             postprocessor = partial(apply_vstart_policy, preserves_zero_vstart=preserves_zero)
             return lower_assembly_builder(context, plan, builder, postprocessor=postprocessor)
@@ -108,6 +126,8 @@ def _validator(min_operands: int):
                     context.instruction,
                     f"{context.instruction.opcode} 的 masked form 当前未支持",
                 )
+        if context.instruction.opcode.startswith("vmerge.") and operands[3] != "v0":
+            raise InstructionValidationError(context.instruction, "vmerge requires the v0 selector")
         validate_source_operands(context, operands)
         return operands
 
@@ -117,6 +137,7 @@ def _validator(min_operands: int):
 _semantic_outputs, _semantic_inputs = make_scalar_result_resolvers(
     gpr_result_opcodes=frozenset({
         "vsetvli", "vsetivli", "vsetvl",
+        "vmv.x.s", "vcpop.m",
         "csrr", "csrrw", "csrrwi", "csrrs", "csrrsi", "csrrc", "csrrci",
     }),
     fpr_result_opcodes=frozenset({"vfmv.f.s"}),
@@ -348,7 +369,10 @@ def build_scalar_registry() -> HandlerRegistry:
     for opcode, operand, category, reads, writes in (
         ("vl1re32.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
         ("vl1re64.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
+        ("vl1re16.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
+        ("vl8re32.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
         ("vs1r.v", "vs3", "memory-store", ("vreg", "vlenb"), ("memory",)),
+        ("vs8r.v", "vs3", "memory-store", ("vreg", "vlenb"), ("memory",)),
     ):
         _register(
             registry, opcode=opcode, category=category, form=f"{operand}, (rs1)",
@@ -377,10 +401,150 @@ def build_scalar_registry() -> HandlerRegistry:
                 form="tuple vd, (rs1), rs2" if strided else "tuple vd, (rs1)",
                 operand_order=order,
                 min_operands=len(order),
-                builder=partial(memory._build_segment_load_lines, eew=eew, fields=fields, is_strided=strided),
+                builder=partial(memory._build_segment_lines, eew=eew, fields=fields, is_strided=strided),
                 mask_policy=MaskPolicy.V0_ONLY,
                 signedness="signed-byte-stride" if strided else "not-applicable",
                 rounding_policy="not-applicable",
             )
 
+    _register_extended_data_specs(registry)
     return registry
+
+
+def _register_extended_data_specs(registry: HandlerRegistry) -> None:
+    """Register the additional integer, floating-point, mask and memory forms."""
+    narrow_sews = frozenset({8, 16, 32})
+    wide_lmuls = _ALL_LMULS - {8.0}
+    e32 = frozenset({32})
+    vv, vx, vi = ("vd", "vs2", "vs1"), ("vd", "vs2", "rs1"), ("vd", "vs2", "simm5")
+    unary, reduction = ("vd", "vs2"), ("vd-m1", "vs2-lmul", "vs1-m1")
+
+    def add(opcode, order, builder, *, category="arithmetic", policy=MaskPolicy.V0_ONLY,
+            signedness="bit-preserving", rounding="not-applicable", **contract):
+        _register(
+            registry, opcode=opcode, category=category, form=", ".join(order), operand_order=order,
+            min_operands=len(order), builder=builder, mask_policy=policy, signedness=signedness,
+            rounding_policy=rounding, **contract,
+        )
+
+    for opcodes, order in (
+        (("vmax.vv", "vmin.vv", "vmul.vv", "vsub.vv", "vand.vv"), vv),
+        (("vmax.vx", "vmul.vx", "vrem.vx", "vand.vx"), vx),
+        (("vsra.vi",), ("vd", "vs2", "uimm5")),
+        (("vneg.v",), unary),
+    ):
+        for opcode in opcodes:
+            add(opcode, order, integer._build_elementwise_lines, rounding="exact-integer")
+
+    for opcodes, order, old_vd in (
+        (("vwaddu.vv", "vwadd.vv", "vwsubu.vv", "vwmul.vv"), ("wide-vd", "narrow-vs2", "narrow-vs1"), False),
+        (("vwaddu.wv", "vwsub.wv", "vwadd.wv"), ("wide-vd", "wide-vs2", "narrow-vs1"), False),
+        (("vwmulu.vx", "vwmul.vx"), ("wide-vd", "narrow-vs2", "rs1"), False),
+        (("vwmaccu.vx", "vwmaccsu.vx", "vwmacc.vx"), ("wide-vd", "rs1", "narrow-vs2"), True),
+        (("vwcvtu.x.x.v",), ("wide-vd", "narrow-vs2"), False),
+    ):
+        for opcode in opcodes:
+            add(opcode, order, integer._build_wide_lines, sews=narrow_sews, lmuls=wide_lmuls,
+                reads_old_vd=old_vd, rounding="exact-integer")
+    add("vzext.vf4", ("vd", "narrow-vs2"), integer._build_wide_lines, sews=frozenset({32, 64}),
+        lmuls=frozenset(value for value in _ALL_LMULS if value >= 0.5), rounding="exact-integer")
+    for opcode, sews in (("vredsum.vs", _ALL_SEWS), ("vwredsum.vs", narrow_sews)):
+        add(opcode, reduction, integer._build_reduction_lines, sews=sews,
+            reads_old_vd=True, rounding="exact-integer")
+
+    for opcodes, order, sews, lmuls, rounded, clip in (
+        (("vnclipu.wi", "vnclip.wi"), ("narrow-vd", "wide-vs2", "uimm5"), narrow_sews, wide_lmuls, True, True),
+        (("vnclipu.wx",), ("narrow-vd", "wide-vs2", "rs1"), narrow_sews, wide_lmuls, True, True),
+        (("vnsrl.wi", "vnsra.wi"), ("narrow-vd", "wide-vs2", "uimm5"), narrow_sews, wide_lmuls, False, False),
+        (("vssra.vi",), ("vd", "vs2", "uimm5"), _ALL_SEWS, _ALL_LMULS, True, False),
+        (("vaaddu.vv",), vv, _ALL_SEWS, _ALL_LMULS, True, False),
+        (("vsaddu.vx", "vssubu.vx"), vx, _ALL_SEWS, _ALL_LMULS, False, True),
+    ):
+        for opcode in opcodes:
+            add(opcode, order, integer._build_fixed_point_lines, sews=sews, lmuls=lmuls,
+                rounding="architectural-vxrm" if rounded else "exact-integer",
+                state_reads=("vl", "vtype", "vreg", "vcsr") if rounded or clip else ("vl", "vtype", "vreg"),
+                state_writes=("vreg", "vcsr", "vxsat") if clip else ("vreg",))
+
+    for opcodes, order, old_vd, rounding in (
+        (("vfsub.vv", "vfdiv.vv"), vv, False, "architectural-frm"),
+        (("vfmin.vv", "vfmax.vv"), vv, False, "not-applicable"),
+        (("vfsub.vf", "vfadd.vf"), ("vd", "vs2", "fp-rs1"), False, "architectural-frm"),
+        (("vfmadd.vf",), ("vd", "fp-rs1", "vs2"), True, "architectural-frm"),
+        (("vfmsac.vv",), ("vd", "vs1", "vs2"), True, "architectural-frm"),
+        (("vfabs.v",), unary, False, "not-applicable"),
+    ):
+        for opcode in opcodes:
+            add(opcode, order, arithmetic._build_float_elementwise_lines, sews=_FLOAT_SEWS,
+                reads_old_vd=old_vd, signedness="floating-point", rounding=rounding)
+    for opcode, sews, rounding in (
+        ("vfredmin.vs", _FLOAT_SEWS, "not-applicable"),
+        ("vfredmax.vs", _FLOAT_SEWS, "not-applicable"),
+        ("vfwredosum.vs", e32, "architectural-frm"),
+        ("vfwredusum.vs", e32, "architectural-frm"),
+    ):
+        add(opcode, reduction, arithmetic._build_vfredosum_vs_lines, sews=sews,
+            reads_old_vd=True, signedness="floating-point", rounding=rounding)
+    for opcode, order, builder, sews, lmuls in (
+        ("vfwadd.wv", ("wide-vd", "wide-vs2", "narrow-vs1"), arithmetic._build_vfwadd_wv_lines, e32, wide_lmuls),
+        ("vfncvt.f.f.w", ("narrow-vd", "wide-vs2"), arithmetic._build_fp_to_narrow_or_integer_lines, e32, wide_lmuls),
+        ("vfcvt.x.f.v", unary, arithmetic._build_fp_to_narrow_or_integer_lines, _FLOAT_SEWS, _ALL_LMULS),
+    ):
+        add(opcode, order, builder, sews=sews, lmuls=lmuls,
+            signedness="floating-point", rounding="architectural-frm")
+
+    for opcodes, order, sews in (
+        (("vmsne.vi", "vmsgt.vi"), ("mask-vd", "vs2", "simm5"), _ALL_SEWS),
+        (("vmslt.vx",), ("mask-vd", "vs2", "rs1"), _ALL_SEWS),
+        (("vmsgtu.vv", "vmsltu.vv"), ("mask-vd", "vs2", "vs1"), _ALL_SEWS),
+        (("vmfle.vf", "vmfgt.vf"), ("mask-vd", "vs2", "fp-rs1"), _FLOAT_SEWS),
+    ):
+        for opcode in opcodes:
+            add(opcode, order, mask._build_compare_lines, category="mask-compare",
+                sews=sews, reads_old_vd=True)
+    for opcode, order in (
+        ("vmand.mm", ("mask-vd", "mask-vs2", "mask-vs1")),
+        ("vmandn.mm", ("mask-vd", "mask-vs2", "mask-vs1")),
+        ("vmmv.m", ("mask-vd", "mask-vs2")),
+    ):
+        add(opcode, order, mask._build_mask_logic_lines, category="mask-logic",
+            policy=MaskPolicy.FORBIDDEN, signedness="mask-bits")
+    for opcode, operand in (("vmerge.vxm", "rs1"), ("vmerge.vvm", "vs1")):
+        add(opcode, ("vd", "vs2", operand, "v0-mask"), mask._build_merge_lines,
+            category="mask-merge", policy=MaskPolicy.FORBIDDEN)
+    add("vcpop.m", ("rd", "mask-vs2"), mask._build_popcount_lines, category="mask-scan",
+        signedness="mask-bits", state_writes=())
+
+    add("vmv.x.s", ("rd", "vs2-m1"), permutation._build_extract_lines,
+        policy=MaskPolicy.FORBIDDEN, state_reads=("vtype", "vreg"), state_writes=())
+    add("vmv.v.v", unary, permutation._build_move_lines, policy=MaskPolicy.FORBIDDEN)
+    for opcode in ("vslide1up.vx", "vslide1down.vx"):
+        add(opcode, vx, permutation._build_slide_one_lines)
+    add("vslidedown.vi", ("vd", "vs2", "uimm5"), permutation._build_slide_down_lines)
+
+    for eew in (8, 16):
+        for prefix, order, store, strided in (
+            ("vse", ("vs3", "base"), True, False),
+            ("vlse", ("vd", "base", "byte-stride"), False, True),
+        ):
+            add(f"{prefix}{eew}.v", order,
+                partial(memory._build_narrow_memory_lines, eew=eew, is_store=store, is_strided=strided),
+                category="memory-store" if store else "memory-load",
+                state_writes=("memory",) if store else ("vreg",))
+    for index_eew in (8, 16, 32, 64):
+        add(f"vluxei{index_eew}.v", ("vd", "base", "index-vs2"),
+            partial(memory._build_indexed_load_lines, index_eew=index_eew), category="memory-load")
+    for prefix, eew, fields in (
+        ("vsseg", 32, 4), ("vsseg", 64, 4), ("vlseg", 16, 4), ("vlseg", 16, 8),
+        ("vlsseg", 8, 4), ("vlsseg", 8, 6), ("vlsseg", 8, 8),
+        ("vssseg", 8, 2), ("vssseg", 8, 4), ("vssseg", 8, 6),
+    ):
+        store = prefix.startswith("vs")
+        strided = prefix in {"vlsseg", "vssseg"}
+        order = ("tuple-vs3" if store else "tuple-vd", "base")
+        if strided:
+            order += ("byte-stride",)
+        add(f"{prefix}{fields}e{eew}.v", order, partial(
+            memory._build_segment_lines, eew=eew, fields=fields, is_strided=strided, is_store=store,
+        ), category="memory-store" if store else "memory-load",
+            state_writes=("memory",) if store else ("vreg",))

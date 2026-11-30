@@ -23,9 +23,15 @@ from typing import List
 
 from riscv.extensions.rvv.analysis.config import StateTracker
 from riscv.extensions.rvv.backends.scalar.support import (
+    _LOAD,
+    _LOAD_UNSIGNED,
+    _STORE,
     _emit_copy_loop,
     _emit_element_shift,
     _emit_forward_loop,
+    _emit_lane_loop,
+    _lane_addresses,
+    _load_state,
     _parse_vector_register_number,
     _maybe_emit_mask_skip_guard,
     _validate_vector_groups,
@@ -168,12 +174,12 @@ def _parse_memory_operands(
 
 
 def _build_whole_register_memory_lines(context) -> list[str]:
-    """Copy one full source register with scalar accesses matching base alignment."""
+    """Copy whole source registers with scalar accesses matching base alignment."""
     insn = context.instruction
     guest_base, _ = _parse_memory_operands(insn, expect_stride=False)
     layout = context.layout
-    total_bytes = layout.vreg_size
-    is_store = insn.opcode == "vs1r.v"
+    total_bytes = int(insn.opcode[2]) * layout.vreg_size
+    is_store = insn.opcode.startswith("vs")
     temps = context.temp_register_allocator
     slot, value, guest, remaining = (temps.alloc_gpr() for _ in range(4))
     narrow = context.new_label("whole_reg_narrow")
@@ -183,9 +189,29 @@ def _build_whole_register_memory_lines(context) -> list[str]:
         f"    andi    {value}, {guest_base}, 7",
         f"    bnez    {value}, {narrow}",
     ])
-    src, dst = (slot, guest_base) if is_store else (guest_base, slot)
-    for offset in range(0, total_bytes, 8):
+    fixed_copy = total_bytes == layout.vreg_size
+    if fixed_copy:
+        guest_address = guest_base
+        block_bytes = total_bytes
+    else:
+        guest_address = guest
+        block_bytes = 32
+        loop = context.new_label("whole_reg_words")
+        lines.extend([
+            f"    mv      {guest}, {guest_base}",
+            f"    li      {remaining}, {total_bytes}",
+            f"{loop}:",
+        ])
+    src, dst = (slot, guest_address) if is_store else (guest_address, slot)
+    for offset in range(0, block_bytes, 8):
         lines.extend([f"    ld      {value}, {offset}({src})", f"    sd      {value}, {offset}({dst})"])
+    if not fixed_copy:
+        lines.extend([
+            f"    addi    {src}, {src}, {block_bytes}",
+            f"    addi    {dst}, {dst}, {block_bytes}",
+            f"    addi    {remaining}, {remaining}, {-block_bytes}",
+            f"    bnez    {remaining}, {loop}",
+        ])
     lines.extend([
         f"    j       {done}",
         f"{narrow}:",
@@ -221,6 +247,64 @@ def _build_vlm_v_lines(context) -> list[str]:
     lines.extend(_emit_copy_loop(context, remaining, src, dst, value, 1))
     lines.append(f"{done}:")
     return lines
+
+
+def _build_narrow_memory_lines(context, *, eew: int, is_store: bool, is_strided: bool) -> list[str]:
+    insn = context.instruction
+    base, stride = _parse_memory_operands(insn, expect_stride=is_strided)
+    size = eew // 8
+    temps = context.temp_register_allocator
+    remaining, guest, slot, value = (temps.alloc_gpr() for _ in range(4))
+    done = context.new_label("narrow_memory_done")
+    lines = [
+        *_load_state(remaining, "vl"),
+        f"    beqz    {remaining}, {done}",
+        f"    mv      {guest}, {base}",
+        *StateAccessEmitter.emit_address(slot, "t6", context.layout.get_offset(insn.operands[0])).splitlines(),
+    ]
+    src, dst = (slot, guest) if is_store else (guest, slot)
+
+    def emit_lane(lane: int) -> list[str]:
+        offset = lane * size
+        return [
+            f"    {_LOAD[size]:<7} {value}, {offset}({src})",
+            f"    {_STORE[size]:<7} {value}, {offset}({dst})",
+        ]
+
+    if stride is None:
+        lines.extend(_emit_lane_loop(context, remaining, ((guest, size), (slot, size)), emit_lane, scratch=value))
+    else:
+        lines.extend(_emit_forward_loop(
+            context, remaining, emit_lane(0), ((guest, stride), (slot, size)),
+            mask_offset=context.layout.get_offset("v0") if uses_explicit_v0_mask(insn) else None,
+            scratch=value,
+        ))
+    lines.append(f"{done}:")
+    return lines
+
+
+def _build_indexed_load_lines(context, *, index_eew: int) -> list[str]:
+    insn = context.instruction
+    base, _ = _parse_memory_operands(insn, expect_stride=False)
+    vd, _, indices = insn.operands[:3]
+    index_size, size = index_eew // 8, context.state.sew // 8
+    temps = context.temp_register_allocator
+    remaining, value = temps.alloc_gpr(), temps.alloc_gpr()
+    setup, steps, address = _lane_addresses(context, ((vd, size), (indices, index_size)))
+    done = context.new_label("indexed_load_done")
+
+    def emit_lane(lane: int) -> list[str]:
+        return [
+            f"    {_LOAD_UNSIGNED[index_size]:<7} {value}, {address(indices, index_size, lane)}",
+            f"    add     {value}, {value}, {base}",
+            f"    {_LOAD[size]:<7} {value}, 0({value})",
+            f"    {_STORE[size]:<7} {value}, {address(vd, size, lane)}",
+        ]
+
+    return [
+        *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
+        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=value), f"{done}:",
+    ]
 
 
 
@@ -763,7 +847,7 @@ def _build_vsse32_v_lines(context) -> list[str]:
 # Segmented load/store
 # ============================================================================
 
-def _build_segment_load_lines(context, *, eew: int, fields: int, is_strided: bool) -> list[str]:
+def _build_segment_lines(context, *, eew: int, fields: int, is_strided: bool, is_store: bool = False) -> list[str]:
     insn = context.instruction
     vd = insn.operands[0]
     rs1, rs2 = _parse_memory_operands(insn, expect_stride=is_strided)
@@ -776,16 +860,19 @@ def _build_segment_load_lines(context, *, eew: int, fields: int, is_strided: boo
     done = context.new_label(f"{insn.opcode.replace('.', '_')}_done")
     mask_offset = context.layout.get_offset("v0") if uses_explicit_v0_mask(insn) else None
 
-    lines = [f"    # {insn.opcode}: segmented load -> {vd} (NF={fields})"]
+    operation = "store" if is_store else "load"
+    lines = [f"    # {insn.opcode}: segmented {operation} {vd} (NF={fields})"]
     _emit_load_vl_from_csr(lines, vl_reg=remaining, addr_reg=remaining)
     lines.append(f"    beqz    {remaining}, {done}")
     lines.append(f"    mv      {src}, {rs1}")
     lines.extend(StateAccessEmitter.emit_address(dst, "t6", offsets[0]).splitlines())
     active = []
     for field, offset in enumerate(offsets):
+        guest, vector = f"{field * size}({src})", f"{offset - offsets[0]}({dst})"
+        source, target = (vector, guest) if is_store else (guest, vector)
         active.extend([
-            f"    {load:<7} {value}, {field * size}({src})",
-            f"    {store:<7} {value}, {offset - offsets[0]}({dst})",
+            f"    {load:<7} {value}, {source}",
+            f"    {store:<7} {value}, {target}",
         ])
     src_step = rs2 if rs2 is not None else fields * size
     lines.extend(_emit_forward_loop(

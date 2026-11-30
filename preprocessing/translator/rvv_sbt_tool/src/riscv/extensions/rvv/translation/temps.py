@@ -75,7 +75,7 @@ def record_vreg_group(start_register: str, width: int) -> None:
         capture.vregs.add(f"v{number}")
 
 
-GPR_TEMP_POOL = ("t0", "t1", "t2", "t3", "t4", "t5", "a0", "a1", "a2", "a3")
+GPR_TEMP_POOL = ("t0", "t1", "t2", "t3", "t4", "t5", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7")
 
 
 FPR_TEMP_POOL = (

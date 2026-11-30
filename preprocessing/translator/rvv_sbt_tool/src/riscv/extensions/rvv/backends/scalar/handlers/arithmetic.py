@@ -22,9 +22,14 @@ from riscv.frontend.literals import parse_integer_literal
 from riscv.registers import normalize_fpr_name
 
 from riscv.extensions.rvv.backends.scalar.support import (
+    _STORE,
     _emit_copy_loop,
     _emit_element_shift,
     _emit_forward_loop,
+    _emit_lane_loop,
+    _integer_immediate,
+    _lane_addresses,
+    _load_state,
     _parse_vector_register_number,
     _maybe_emit_mask_skip_guard,
     _validate_vector_groups,
@@ -71,6 +76,9 @@ def _get_float_instr(suffix: str, sew: int) -> str:
             'div': 'fdiv.s',
             'sqrt': 'fsqrt.s',
             'sgnjn': 'fsgnjn.s',
+            'sgnjx': 'fsgnjx.s',
+            'min': 'fmin.s',
+            'max': 'fmax.s',
         }
     else:  # sew == 64
         instr_map = {
@@ -85,6 +93,9 @@ def _get_float_instr(suffix: str, sew: int) -> str:
             'div': 'fdiv.d',
             'sqrt': 'fsqrt.d',
             'sgnjn': 'fsgnjn.d',
+            'sgnjx': 'fsgnjx.d',
+            'min': 'fmin.d',
+            'max': 'fmax.d',
         }
     return instr_map[suffix]
 
@@ -110,45 +121,9 @@ def _emit_float_lane_loop(
     size: int,
     emit_lane: Callable[[int], list[str]],
 ) -> list[str]:
-    unroll = 4
-    mask_offset = context.layout.get_offset("v0") if uses_explicit_v0_mask(context.instruction) else None
-    if mask_offset is not None or context.state.get_vlmax() < unroll:
-        return _emit_forward_loop(
-            context, remaining, emit_lane(0), ((pointer, size),),
-            mask_offset=mask_offset,
-        )
-
-    # Unroll four consecutive lanes without changing their FP operation order.
-    loop = context.new_label(context.instruction.opcode.replace(".", "_"))
-    single, tail, tail_loop, end = (
-        f"{loop}_{suffix}" for suffix in ("single", "tail", "tail_loop", "end")
+    return _emit_lane_loop(
+        context, remaining, ((pointer, size),), lambda lane: emit_lane(lane * size)
     )
-    lines = [
-        f"    addi    {remaining}, {remaining}, -1",
-        f"    beqz    {remaining}, {single}",
-        f"    addi    {remaining}, {remaining}, {1 - unroll}",
-        f"    bltz    {remaining}, {tail}",
-        f"{loop}:",
-    ]
-    for lane in range(unroll):
-        lines.extend(emit_lane(lane * size))
-    lines.extend([
-        f"    addi    {pointer}, {pointer}, {unroll * size}",
-        f"    addi    {remaining}, {remaining}, {-unroll}",
-        f"    bgez    {remaining}, {loop}",
-        f"{tail}:",
-        f"    andi    {remaining}, {remaining}, {unroll - 1}",
-        f"    beqz    {remaining}, {end}",
-        f"{tail_loop}:", *emit_lane(0),
-        f"    addi    {pointer}, {pointer}, {size}",
-        f"    addi    {remaining}, {remaining}, -1",
-        f"    bnez    {remaining}, {tail_loop}",
-        f"    j       {end}",
-        f"{single}:", *emit_lane(0),
-        f"{end}:",
-    ])
-    return lines
-
 
 
 # ============================================================================
@@ -597,56 +572,63 @@ _FLOAT_ELEMENTWISE = {
     "vfmul.vf": ("mul", (1, 2)),
     "vfmul.vv": ("mul", (1, 2)),
     "vfadd.vv": ("add", (1, 2)),
+    "vfadd.vf": ("add", (1, 2)),
+    "vfsub.vv": ("sub", (1, 2)),
+    "vfsub.vf": ("sub", (1, 2)),
+    "vfdiv.vv": ("div", (1, 2)),
     "vfneg.v": ("sgnjn", (1, 1)),
+    "vfabs.v": ("sgnjx", (1, 1)),
+    "vfmin.vv": ("min", (1, 2)),
+    "vfmax.vv": ("max", (1, 2)),
     "vfmacc.vv": ("madd", (1, 2, 0)),
     "vfmadd.vv": ("madd", (1, 0, 2)),
+    "vfmadd.vf": ("madd", (1, 0, 2)),
+    "vfmsac.vv": ("msub", (1, 2, 0)),
 }
 
 
 def _build_float_elementwise_lines(context) -> list[str]:
     """Lower floating-point lanes through one advancing simulated-state pointer."""
-    insn, state, layout = context.instruction, context.state, context.layout
+    insn, state = context.instruction, context.state
     vd = insn.operands[0]
     operation, indices = _FLOAT_ELEMENTWISE[insn.opcode]
-    operands = tuple(insn.operands[index] for index in indices)
+    scalar_index = (
+        1 if insn.opcode == "vfmadd.vf" else 2 if insn.opcode.endswith(".vf") else None
+    )
+    sources = tuple(insn.operands[index] for index in indices if index != scalar_index)
     scalar = None
-    sources = operands
-    if insn.opcode == "vfmul.vf":
-        sources = operands[:-1]
-        scalar = normalize_fpr_name(operands[-1])
+    if scalar_index is not None:
+        scalar = normalize_fpr_name(insn.operands[scalar_index])
         if scalar is None:
-            raise ValueError(f"Expected a floating-point register, got {operands[-1]}")
+            raise ValueError(f"Expected a floating-point register, got {insn.operands[scalar_index]}")
 
-    offsets = {reg: layout.get_offset(reg) for reg in (vd, *sources)}
-    start = min(offsets.values())
-    # Register slots are 128-byte aligned, leaving room for the unrolled lanes.
-    base = 2048 if max(offsets.values()) - start > 2047 else start
+    size = state.sew // 8
     load = _get_float_instr("load", state.sew)
     store = _get_float_instr("store", state.sew)
     opcode = _get_float_instr(operation, state.sew)
     temps = context.temp_register_allocator
-    remaining, pointer = temps.alloc_gpr(), temps.alloc_gpr()
+    remaining = temps.alloc_gpr()
+    setup, steps, address = _lane_addresses(context, tuple((reg, size) for reg in (vd, *sources)))
     values = {reg: temps.alloc_fpr() for reg in dict.fromkeys(sources)}
     result = values.get(vd, values[sources[0]])
-    args = [values[reg] for reg in sources]
-    if scalar is not None:
-        args.append(scalar)
-    fp_operands = ", ".join(args)
+    fp_operands = ", ".join(
+        scalar if index == scalar_index else values[insn.operands[index]] for index in indices
+    )
 
-    def emit_lane(offset: int) -> list[str]:
+    def emit_lane(lane: int) -> list[str]:
         return [
-            *(f"    {load:<7} {value}, {offsets[reg] - base + offset}({pointer})"
+            *(f"    {load:<7} {value}, {address(reg, size, lane)}"
               for reg, value in values.items()),
             f"    {opcode:<7} {result}, {fp_operands}",
-            f"    {store:<7} {result}, {offsets[vd] - base + offset}({pointer})",
+            f"    {store:<7} {result}, {address(vd, size, lane)}",
         ]
 
     done = context.new_label(f"{insn.opcode.replace('.', '_')}_done")
     lines = [f"    # {insn.op_str}"]
     _emit_load_vl_from_csr(lines, remaining, remaining)
     lines.append(f"    beqz    {remaining}, {done}")
-    lines.extend(StateAccessEmitter.emit_address(pointer, "t6", base).splitlines())
-    lines.extend(_emit_float_lane_loop(context, remaining, pointer, state.sew // 8, emit_lane))
+    lines.extend(setup)
+    lines.extend(_emit_lane_loop(context, remaining, steps, emit_lane))
     lines.append(f"{done}:")
     return lines
 
@@ -1353,33 +1335,90 @@ def _build_vfredusum_vs_lines(context) -> list[str]:
 
 
 def _build_vfredosum_vs_lines(context) -> list[str]:
-    vd, vs2, vs1 = context.instruction.operands[:3]
+    insn = context.instruction
+    vd, vs2, vs1 = insn.operands[:3]
     sew = context.state.sew
+    widening = insn.opcode.startswith("vfw")
+    accumulator_sew = 2 * sew if widening else sew
     load = _get_float_instr("load", sew)
-    store = _get_float_instr("store", sew)
-    add = _get_float_instr("add", sew)
+    load_seed = _get_float_instr("load", accumulator_sew)
+    store = _get_float_instr("store", accumulator_sew)
+    operation = {"vfredmin.vs": "min", "vfredmax.vs": "max"}.get(insn.opcode, "add")
+    combine = _get_float_instr(operation, accumulator_sew)
     temps = context.temp_register_allocator
     remaining, pointer = temps.alloc_gpr(), temps.alloc_gpr()
     acc, value = temps.alloc_fpr(), temps.alloc_fpr()
-    done = context.new_label("vfredosum_vs_done")
+    done = context.new_label("float_reduction_done")
     lines: list[str] = []
 
     def emit_lane(offset: int) -> list[str]:
-        return [
-            f"    {load:<7} {value}, {offset}({pointer})",
-            f"    {add:<7} {acc}, {acc}, {value}",
-        ]
+        lines = [f"    {load:<7} {value}, {offset}({pointer})"]
+        if widening:
+            lines.append(f"    fcvt.d.s {value}, {value}")
+        lines.append(f"    {combine:<7} {acc}, {acc}, {value}")
+        return lines
 
     _emit_load_vl_from_csr(lines, remaining, remaining)
     lines.append(f"    beqz    {remaining}, {done}")
     lines.extend(StateAccessEmitter.emit_address(pointer, "t6", context.layout.get_offset(vs1)).splitlines())
-    lines.append(f"    {load:<7} {acc}, 0({pointer})")
+    lines.append(f"    {load_seed:<7} {acc}, 0({pointer})")
     lines.extend(StateAccessEmitter.emit_address(pointer, "t6", context.layout.get_offset(vs2)).splitlines())
     lines.extend(_emit_float_lane_loop(context, remaining, pointer, sew // 8, emit_lane))
     lines.extend(StateAccessEmitter.emit_address(pointer, "t6", context.layout.get_offset(vd)).splitlines())
     lines.append(f"    {store:<7} {acc}, 0({pointer})")
     lines.append(f"{done}:")
     return lines
+
+
+def _build_vfwadd_wv_lines(context) -> list[str]:
+    vd, vs2, vs1 = context.instruction.operands[:3]
+    temps = context.temp_register_allocator
+    remaining = temps.alloc_gpr()
+    lhs, rhs = temps.alloc_fpr(), temps.alloc_fpr()
+    setup, steps, address = _lane_addresses(context, ((vd, 8), (vs2, 8), (vs1, 4)))
+    done = context.new_label("vfwadd_done")
+
+    def emit_lane(lane: int) -> list[str]:
+        return [
+            f"    fld     {lhs}, {address(vs2, 8, lane)}",
+            f"    flw     {rhs}, {address(vs1, 4, lane)}",
+            f"    fcvt.d.s {rhs}, {rhs}",
+            f"    fadd.d  {lhs}, {lhs}, {rhs}",
+            f"    fsd     {lhs}, {address(vd, 8, lane)}",
+        ]
+
+    return [
+        *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
+        *_emit_lane_loop(context, remaining, steps, emit_lane), f"{done}:",
+    ]
+
+
+def _build_fp_to_narrow_or_integer_lines(context) -> list[str]:
+    insn = context.instruction
+    vd, vs2 = insn.operands[:2]
+    size = context.state.sew // 8
+    narrow = insn.opcode == "vfncvt.f.f.w"
+    source_size = 8 if narrow else size
+    temps = context.temp_register_allocator
+    remaining, fp = temps.alloc_gpr(), temps.alloc_fpr()
+    result = fp if narrow else temps.alloc_gpr()
+    setup, steps, address = _lane_addresses(context, ((vd, size), (vs2, source_size)))
+    done = context.new_label("fp_conversion_done")
+    load = "flw" if source_size == 4 else "fld"
+    convert = "fcvt.s.d" if narrow else ("fcvt.w.s" if size == 4 else "fcvt.l.d")
+    store = "fsw" if narrow else _STORE[size]
+
+    def emit_lane(lane: int) -> list[str]:
+        return [
+            f"    {load:<7} {fp}, {address(vs2, source_size, lane)}",
+            f"    {convert} {result}, {fp}",
+            f"    {store:<7} {result}, {address(vd, size, lane)}",
+        ]
+
+    return [
+        *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
+        *_emit_lane_loop(context, remaining, steps, emit_lane), f"{done}:",
+    ]
 
 
 def _build_vcompress_vm_lines(context) -> list[str]:
@@ -1685,14 +1724,6 @@ def _build_vfncvt_f_xu_w_lines(context) -> list[str]:
     lines.append(f"{loop_label}_end:")
 
     return lines
-
-
-def _integer_immediate(operand: str, *, unsigned: bool = False) -> int:
-    value = parse_integer_literal(operand)
-    low, high = (0, 31) if unsigned else (-16, 15)
-    if not low <= value <= high:
-        raise ValueError(f"Immediate must be in [{low}, {high}]: {operand}")
-    return value
 
 
 def _build_vslideup_vi_lines(context) -> list[str]:
