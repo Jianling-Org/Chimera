@@ -364,6 +364,7 @@ class FunctionVTypeSummary:
     normal_return: bool = False
     unknown_exit: bool = False
     provenance: str = "internal-cfg:summary"
+    link_register: str = "ra"
 
     @property
     def has_unknown_effect(self) -> bool:

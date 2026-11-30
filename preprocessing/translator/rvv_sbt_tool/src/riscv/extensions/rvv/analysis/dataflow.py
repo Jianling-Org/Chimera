@@ -153,6 +153,10 @@ class VectorConfigAnalyzer:
             )
         call_graph = structure.call_graph
         summaries = self._compute_function_summaries(target, call_graph, structure)
+        callsite_vtypes: dict[int, set[VTypeSpec]] = {
+            address: set() for address, summary in summaries.items()
+            if summary.link_register == "t0" and summary.normal_return
+        }
         analyses: dict[int, FunctionAnalysis] = {}
         for function in functions:
             if not function.instructions:
@@ -163,7 +167,20 @@ class VectorConfigAnalyzer:
                 call_graph=call_graph,
                 function_summaries=summaries,
                 initial_vtype=initial_vtype,
+                callsite_vtypes=callsite_vtypes,
             )
+        if callsite_vtypes:
+            # Alternate-link leaf helpers can consume the caller's configuration
+            # before their first vset. Keep an unknown entry to guard other callers.
+            for function in functions:
+                if entry_vtypes := callsite_vtypes.get(function.start_addr):
+                    analyses[function.start_addr] = self.analyze_function(
+                        function,
+                        structure=structure.functions[function.start_addr],
+                        call_graph=call_graph,
+                        function_summaries=summaries,
+                        entry_vtypes=frozenset(entry_vtypes),
+                    )
         metrics = self._collect_metrics(target, analyses)
         result = ProgramAnalysis(
             functions=analyses,
@@ -181,6 +198,8 @@ class VectorConfigAnalyzer:
         call_graph: CallGraph | None = None,
         function_summaries: dict[int, FunctionVTypeSummary] | None = None,
         initial_vtype: VTypeSpec | None = None,
+        entry_vtypes: frozenset[VTypeSpec] = frozenset(),
+        callsite_vtypes: dict[int, set[VTypeSpec]] | None = None,
     ) -> FunctionAnalysis:
         # Interprocedural effects have already been summarized for every
         # function. Scalar-only bodies have no vtype consumers to materialize.
@@ -223,8 +242,11 @@ class VectorConfigAnalyzer:
                 if is_primary
                 else UNKNOWN_SECONDARY_ENTRY_CANDIDATE
             )
+            configs = {seed_candidate}
+            if is_primary:
+                configs.update(VTypeCandidate.from_spec(spec) for spec in entry_vtypes)
             seed = _State(
-                configs=frozenset({seed_candidate}),
+                configs=frozenset(configs),
                 provenance=frozenset(
                     {
                         "explicit-initial-vtype"
@@ -263,6 +285,14 @@ class VectorConfigAnalyzer:
                 if successor not in queued:
                     worklist.append(successor)
                     queued.add(successor)
+
+        if callsite_vtypes and call_graph is not None:
+            for edge in call_graph.edges_for(function.start_addr):
+                state = before.get(edge.call_address)
+                if edge.target_is_function_entry and edge.link_register == "t0" and state is not None:
+                    target_vtypes = callsite_vtypes.get(edge.target_function_start)
+                    if target_vtypes is not None:
+                        target_vtypes.update(c.to_vtype_spec() for c in state.configs if c.known_vtype)
 
         instruction_results: dict[int, InstructionAnalysis] = {}
         for instruction in function.instructions:
@@ -381,18 +411,20 @@ class VectorConfigAnalyzer:
         """将一个函数摘要应用到调用点的 vtype 候选集合。"""
 
         inputs = incoming or frozenset({UNKNOWN_VTYPE_CANDIDATE})
+        edge = call_graph.edge_for_call(instruction.address) if call_graph else None
         summary: FunctionVTypeSummary | None = None
-        if call_graph is not None and function_summaries is not None:
-            edge = call_graph.edge_for_call(instruction.address)
-            if (
-                edge is not None
-                and edge.target_function_start is not None
-                and edge.target_is_function_entry
-            ):
-                summary = function_summaries.get(edge.target_function_start)
+        if (
+            function_summaries is not None
+            and edge is not None
+            and edge.target_function_start is not None
+            and edge.target_is_function_entry
+        ):
+            summary = function_summaries.get(edge.target_function_start)
 
-        if summary is None or not summary.normal_return:
-            edge = call_graph.edge_for_call(instruction.address) if call_graph else None
+        if (
+            edge is None or summary is None or not summary.normal_return
+            or edge.link_register != summary.link_register
+        ):
             if edge is not None and edge.target_function_start is not None:
                 unresolved_reason = (
                     "direct call target is an interior function address without "
@@ -480,6 +512,17 @@ class VectorConfigAnalyzer:
             for function in program.functions
             if function.instructions
         }
+        edges = call_graph.edge_by_call_address.values()
+        alternate_targets = {
+            edge.target_function_start for edge in edges
+            if edge.target_is_function_entry and edge.link_register == "t0"
+        }
+        if alternate_targets:
+            alternate_targets.difference_update(
+                edge.target_function_start for edge in edges
+                if edge.target_is_function_entry and edge.link_register != "t0"
+            )
+
         summaries: dict[int, FunctionVTypeSummary] = {}
         for component in bottom_up_sccs(call_graph, functions):
             recursive = len(component) > 1 or any(
@@ -493,14 +536,48 @@ class VectorConfigAnalyzer:
                 function = functions.get(function_start)
                 if function is None:
                     continue
+                # A leaf reached through jal t0 still has its return address
+                # in t0 only if no instruction can replace it.
+                alternate_link = (
+                    function_start in alternate_targets
+                    and not call_graph.edges_for(function_start)
+                    and all(self._defined_scalar_register(insn) != "t0" for insn in function.instructions)
+                )
                 summaries[function_start] = self._summarize_function(
                     function,
                     structure=structure.functions[function_start],
                     call_graph=call_graph,
                     summaries=summaries,
                     recursive_members=recursive_members,
+                    link_register="t0" if alternate_link else "ra",
                 )
         return summaries
+
+    @staticmethod
+    def _is_alternate_return(instruction: RVInstruction) -> bool:
+        opcode = instruction.opcode.lower()
+        operands = instruction.operands
+        if opcode == "jr" and len(operands) == 1:
+            return normalize_gpr_name(operands[0]) == "t0"
+        if (
+            opcode != "jalr" or len(operands) not in {2, 3}
+            or normalize_gpr_name(operands[0]) != "zero"
+        ):
+            return False
+        if len(operands) == 3:
+            base, offset = operands[1:]
+        else:
+            offset, separator, base = operands[1].partition("(")
+            if not separator:
+                base, offset = offset, "0"
+            elif base.endswith(")"):
+                base = base[:-1]
+            else:
+                return False
+        try:
+            return normalize_gpr_name(base) == "t0" and parse_integer_literal(offset or "0") == 0
+        except ValueError:
+            return False
 
     def _summarize_function(
         self,
@@ -510,6 +587,7 @@ class VectorConfigAnalyzer:
         call_graph: CallGraph,
         summaries: dict[int, FunctionVTypeSummary],
         recursive_members: set[int],
+        link_register: str,
     ) -> FunctionVTypeSummary:
         """用 ``PRESERVE_INPUT`` 符号状态分析一个函数的返回效果。"""
 
@@ -531,6 +609,7 @@ class VectorConfigAnalyzer:
                 }),
                 normal_return=False,
                 unknown_exit=True,
+                link_register=link_register,
             )
 
         before: dict[int, _EffectState] = {}
@@ -543,6 +622,7 @@ class VectorConfigAnalyzer:
             queued.add(entry)
 
         return_effects: set[VTypeEffect] = set()
+        alternate_returns: set[int] = set()
         normal_return = False
         unknown_exit = False
 
@@ -560,12 +640,20 @@ class VectorConfigAnalyzer:
             )
             opcode = instruction.opcode.lower()
 
-            if opcode == "ret":
+            alternate_return = link_register == "t0" and self._is_alternate_return(instruction)
+            if alternate_return or (opcode == "ret" and link_register == "ra"):
                 return_effects.update(outgoing.effects)
                 normal_return = True
+                if alternate_return:
+                    alternate_returns.add(address)
                 continue
-            if opcode in {"ecall", "ebreak", "jr"}:
+            if opcode in {"ecall", "ebreak", "jr", "ret"}:
                 unknown_exit = True
+                if opcode == "ret":
+                    return_effects.add(VTypeEffect.unknown(
+                        "return does not use the inferred link register",
+                        source_instruction=address,
+                    ))
                 continue
             if opcode == "jalr" and not TextProgramIndex.is_call(instruction):
                 unknown_exit = True
@@ -628,7 +716,7 @@ class VectorConfigAnalyzer:
         # CFG 中存在未解析的间接出口时，文本无法证明该路径不会以另一
         # 个 vtype 返回。若函数已有正常返回，显式加入 unknown；若没有
         # 正常返回，也必须把摘要标成 unknown，避免调用者乐观传播。
-        if cfg.unknown_exit:
+        if cfg.unknown_exit_addresses - alternate_returns:
             unknown_exit = True
             return_effects.add(
                 VTypeEffect.unknown(
@@ -648,6 +736,7 @@ class VectorConfigAnalyzer:
             effects=frozenset(return_effects),
             normal_return=normal_return,
             unknown_exit=unknown_exit,
+            link_register=link_register,
         )
 
     def _transfer_effects(
@@ -725,7 +814,7 @@ class VectorConfigAnalyzer:
                 )
             }
         summary = summaries.get(edge.target_function_start)
-        if summary is None or not summary.normal_return:
+        if summary is None or not summary.normal_return or edge.link_register != summary.link_register:
             return {
                 VTypeEffect.unknown(
                     "callee has no statically known normal return effect",

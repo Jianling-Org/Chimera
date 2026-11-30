@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from riscv.frontend.parser import AsmParser
 from riscv.extensions.rvv.translation.pipeline import analyze_program
 from riscv.frontend.model import CallEdgeKind
@@ -366,6 +368,69 @@ def test_program_call_summary_propagates_constant_vtype():
     assert analysis.for_function(functions[1].start_addr).at(vadd.address).known_specs()[0].lmul == 2.0
     assert analysis.for_function(functions[1].start_addr).at(vadd.address).known_specs()[0].vta == 0
     assert analysis.for_function(functions[1].start_addr).at(vadd.address).known_specs()[0].vma == 0
+
+
+@pytest.mark.parametrize("link,setup,return_insn,known", [
+    ("t0", "nop", "jr t0", True),
+    ("x5", "nop", "jalr zero, 0(x5)", True),
+    ("t0", "nop", "jalr x0, t0, 0", True),
+    ("t0", "nop", "ret", False),
+    ("ra", "nop", "jr t0", False),
+    ("t0", "li t0, 0", "jr t0", False),
+    ("t0", "nop", "jalr zero, 4(t0)", False),
+])
+def test_call_summary_matches_alternate_link_register(link, setup, return_insn, known):
+    functions = _parse(f"""
+0000000000001000 <caller>:
+    1000: 0d057557             vsetivli zero, 4, e16, m1, tu, mu
+    1004: 01c002ef             jal      {link}, 1020 <helper>
+    1008: 02050527             vse8.v   v10, (a0)
+    100c: 8082                 ret
+0000000000001020 <helper>:
+    1020: 00000013             {setup}
+    1024: 02b50557             vadd.vv  v10, v10, v11
+    1028: cc747057             vsetivli zero, 8, e8, mf2, ta, ma
+    102c: 8282                 {return_insn}
+""")
+    analysis = analyze_functions(functions)
+    result = analysis.for_function(0x1000).at(0x1008)
+    helper = analysis.for_function(0x1020).at(0x1024)
+    assert helper.vtype_unknown  # Dispatch still checks the runtime vtype.
+    if known:
+        assert not result.vtype_unknown
+        assert str(result.definite_vtype.to_vtype_spec()) == "e8,mf2,ta,ma"
+        assert [str(spec) for spec in helper.known_specs()] == ["e16,m1,tu,mu"]
+    else:
+        assert result.vtype_unknown
+        assert not helper.known_specs()
+
+
+def test_alternate_call_preserves_unknown_from_unmatched_return():
+    functions = _parse("""
+0000000000001000 <caller>:
+    1000: ff010113             addi     sp, sp, -16
+    1004: 00113423             sd       ra, 8(sp)
+    1008: c1027057             vsetivli zero, 4, e32, m1, tu, mu
+    100c: 014002ef             jal      t0, 1020 <helper>
+    1010: 030c0457             vadd.vv  v8, v16, v24
+    1014: 00813083             ld       ra, 8(sp)
+    1018: 01010113             addi     sp, sp, 16
+    101c: 8082                 ret
+0000000000001020 <helper>:
+    1020: 00050663             beqz     a0, 102c <helper+0xc>
+    1024: cc747057             vsetivli zero, 8, e8, mf2, ta, ma
+    1028: 00028067             jr       t0
+    102c: 00028093             mv       ra, t0
+    1030: c0827057             vsetivli zero, 4, e16, m1, tu, mu
+    1034: 8082                 ret
+""")
+
+    analysis = analyze_functions(functions)
+    summary = analysis.function_summaries[0x1020]
+    caller = analysis.for_function(0x1000).at(0x1010)
+    assert summary.normal_return and summary.unknown_exit and summary.has_unknown_effect
+    assert caller.vtype_unknown
+    assert [str(spec) for spec in caller.known_specs()] == ["e8,mf2,ta,ma"]
 
 
 def test_interior_direct_call_does_not_apply_function_entry_summary():

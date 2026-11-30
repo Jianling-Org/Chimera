@@ -9,6 +9,7 @@ from typing import Iterable, Iterator
 from riscv.frontend.text_index import TextProgramIndex
 from riscv.frontend.model import CallEdge, CallEdgeKind, CallGraph
 from riscv.frontend.model import RVFunction, RVProgram
+from riscv.registers import normalize_gpr_name
 
 
 class CallGraphBuilder:
@@ -78,6 +79,9 @@ class CallGraphBuilder:
                     provenance = "text:direct-target-interior"
                 else:
                     provenance = "text:direct-target"
+                link_register = "ra"
+                if kind is CallEdgeKind.DIRECT_CALL and len(instruction.operands) > 1:
+                    link_register = normalize_gpr_name(str(instruction.operands[0]))
                 edge = CallEdge(
                     caller_function_start=function.start_addr,
                     call_address=instruction.address,
@@ -96,6 +100,7 @@ class CallGraphBuilder:
                         and not is_external_stub
                     ),
                     provenance=provenance,
+                    link_register=link_register,
                 )
                 by_caller[function.start_addr].append(edge)
                 by_address[instruction.address] = edge

@@ -351,6 +351,7 @@ class CallEdge:
     target_is_function_entry: bool = False
     resolved: bool = False
     provenance: str = "text"
+    link_register: str | None = "ra"
 
 
 @dataclass
