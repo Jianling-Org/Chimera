@@ -12,20 +12,23 @@ RVV 算术指令翻译模块
 """
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import List
 
 from riscv.extensions.rvv.instruction import uses_explicit_v0_mask
 from riscv.extensions.rvv.runtime.access import StateAccessEmitter
 from riscv.extensions.rvv.runtime.layout import CSR_OFFSETS
 from riscv.extensions.rvv.translation.contracts import InstructionValidationError
+from riscv.extensions.rvv.translation.temps import TempRegisterAllocator
 from riscv.frontend.literals import parse_integer_literal
 from riscv.registers import normalize_fpr_name
 
-from riscv.extensions.rvv.backends.scalar.handlers import half
+from riscv.extensions.rvv.backends.scalar.handlers import half, mask
 from riscv.extensions.rvv.backends.scalar.handlers.half import _emit_fp16_to_fp32
 
 from riscv.extensions.rvv.backends.scalar.support import (
     _STORE,
+    _advance_pointers,
     _emit_copy_loop,
     _emit_element_shift,
     _emit_forward_loop,
@@ -33,8 +36,8 @@ from riscv.extensions.rvv.backends.scalar.support import (
     _integer_immediate,
     _lane_addresses,
     _load_state,
-    _parse_vector_register_number,
     _maybe_emit_mask_skip_guard,
+    _resume_unmasked,
     _validate_vector_groups,
 )
 
@@ -179,6 +182,8 @@ def _build_vfmacc_vf_lines(context) -> list[str]:
             store(vd[i], ft1)
     :return: 生成的汇编代码行列表
     """
+    if context.state.sew == 16:
+        return _build_float_elementwise_lines(context)
     insn = context.instruction
     state = context.state
     allocator = context.layout
@@ -197,7 +202,7 @@ def _build_vfmacc_vf_lines(context) -> list[str]:
     # 使用 TempRegisterAllocator 动态分配所有临时寄存器，
     # 避免与指令操作数中的标量寄存器冲突。
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     csr_addr_reg = temps.alloc_gpr()
     element_offset_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -224,12 +229,13 @@ def _build_vfmacc_vf_lines(context) -> list[str]:
 
     # ========== 从 CSR 加载 vl ==========
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
     lines.append("")
 
     # ========== 循环体 ==========
     loop_label = new_label("vfmacc")
     lines.append(f"{loop_label}:                         # 循环入口")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end    # 如果 vl == 0，退出循环")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end    # 如果 vl == 0，退出循环")
     lines.append("")
 
     # 计算当前元素偏移: (vl_reg - 1) * element_size
@@ -306,6 +312,8 @@ def _build_vfnmsac_vf_lines(context) -> list[str]:
     - 因此与标量 FPU 的 `fnmsub.s/d` 精确对应。
     :return: 生成的标量汇编代码
     """
+    if context.state.sew == 16:
+        return _build_float_elementwise_lines(context)
     insn = context.instruction
     state = context.state
     allocator = context.layout
@@ -325,7 +333,7 @@ def _build_vfnmsac_vf_lines(context) -> list[str]:
     # form 仍稳定选中 t0-t4，但寄存器破坏集会由分配器直接
     # 写入 LoweringResult，不再需要 emitter 反解析汇编文本。
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     csr_addr_reg = temps.alloc_gpr()
     element_offset_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -347,11 +355,12 @@ def _build_vfnmsac_vf_lines(context) -> list[str]:
     lines.append("")
 
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
     lines.append("")
 
     loop_label = new_label("vfnmsac_vf")
     lines.append(f"{loop_label}:                         # 循环入口")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end    # 如果 vl == 0，退出循环")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end    # 如果 vl == 0，退出循环")
     lines.append("")
 
     lines.append("    # 计算元素索引和偏移")
@@ -412,6 +421,8 @@ def _build_vfnmsac_vf_lines(context) -> list[str]:
 
 
 def _build_vfmsac_vf_lines(context) -> list[str]:
+    if context.state.sew == 16:
+        return _build_float_elementwise_lines(context)
     vd, rs1, vs2 = context.instruction.operands[:3]
     scalar = normalize_fpr_name(rs1)
     if scalar is None:
@@ -447,7 +458,7 @@ def _build_vfmsac_vf_lines(context) -> list[str]:
     _emit_load_vl_from_csr(lines, remaining, remaining)
     lines.append(f"    beqz    {remaining}, {done}")
     lines.extend(StateAccessEmitter.emit_address(pointer, "t6", base).splitlines())
-    lines.extend(_emit_float_lane_loop(context, remaining, pointer, size, emit_lane))
+    lines.extend(_emit_lane_loop(context, remaining, ((pointer, size),), lambda lane: emit_lane(lane * size), resume_to=done))
     lines.append(f"{done}:")
     return lines
 
@@ -501,7 +512,7 @@ def _build_vadd_vv_lines(context) -> list[str]:
     # `vadd.vv` 虽然只有向量操作数，不会直接与标量语义寄存器冲突，
     # 但这里仍统一迁到 temp allocator，保持所有已支持 handler 的风格一致。
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     csr_addr_reg = temps.alloc_gpr()
     element_offset_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -513,11 +524,12 @@ def _build_vadd_vv_lines(context) -> list[str]:
 
     # 从 CSR 加载 vl
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
 
     # 循环体
     loop_label = new_label("vadd_vv")
     lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
 
     # 计算元素偏移
     lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
@@ -584,6 +596,9 @@ _FLOAT_ELEMENTWISE = {
     "vfmin.vv": ("min", (1, 2)),
     "vfmax.vv": ("max", (1, 2)),
     "vfmacc.vv": ("madd", (1, 2, 0)),
+    "vfmacc.vf": ("madd", (1, 2, 0)),
+    "vfnmsac.vf": ("nmsub", (1, 2, 0)),
+    "vfmsac.vf": ("msub", (1, 2, 0)),
     "vfmadd.vv": ("madd", (1, 0, 2)),
     "vfmadd.vf": ("madd", (1, 0, 2)),
     "vfmsac.vv": ("msub", (1, 2, 0)),
@@ -593,13 +608,13 @@ _FLOAT_ELEMENTWISE = {
 def _build_float_elementwise_lines(context) -> list[str]:
     """Lower floating-point lanes through one advancing simulated-state pointer."""
     insn, state = context.instruction, context.state
-    if insn.opcode == "vfmul.vv" and state.sew == 16:
-        return half._build_vfmul_lines(context)
     vd = insn.operands[0]
     operation, indices = _FLOAT_ELEMENTWISE[insn.opcode]
-    scalar_index = (
-        1 if insn.opcode == "vfmadd.vf" else 2 if insn.opcode.endswith(".vf") else None
-    )
+    scalar_index = 1 if len(indices) == 3 else 2
+    if not insn.opcode.endswith(".vf"):
+        scalar_index = None
+    if state.sew == 16:
+        return half._build_fp16_lines(context, operation=operation, indices=indices, scalar_index=scalar_index)
     sources = tuple(insn.operands[index] for index in indices if index != scalar_index)
     scalar = None
     if scalar_index is not None:
@@ -633,7 +648,7 @@ def _build_float_elementwise_lines(context) -> list[str]:
     _emit_load_vl_from_csr(lines, remaining, remaining)
     lines.append(f"    beqz    {remaining}, {done}")
     lines.extend(setup)
-    lines.extend(_emit_lane_loop(context, remaining, steps, emit_lane))
+    lines.extend(_emit_lane_loop(context, remaining, steps, emit_lane, resume_to=done))
     lines.append(f"{done}:")
     return lines
 
@@ -677,6 +692,8 @@ def _build_vfwmacc_vv_lines(context) -> list[str]:
       因此无需额外处理寄存器组边界。
     :return: 生成的汇编代码行列表
     """
+    if context.state.sew == 16:
+        return half._build_fp16_widening_mac_lines(context)
     insn = context.instruction
     state = context.state
     allocator = context.layout
@@ -712,7 +729,7 @@ def _build_vfwmacc_vv_lines(context) -> list[str]:
     # widening 版本同时需要两套索引偏移，但因为这里只有向量操作数，
     # 所有 GPR/FPR temp 都可以安全地从 allocator 统一分配。
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     csr_addr_reg = temps.alloc_gpr()
     src_offset_reg = temps.alloc_gpr()
     dst_offset_reg = temps.alloc_gpr()
@@ -728,11 +745,12 @@ def _build_vfwmacc_vv_lines(context) -> list[str]:
 
     # 从 CSR 中读取运行时 vl，保持与其他向量翻译路径一致。
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
     lines.append("")
 
     loop_label = new_label("vfwmacc_vv")
     lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
     lines.append("")
 
     # 同一个逻辑元素索引 i，会对应两种不同的字节步长：
@@ -811,66 +829,29 @@ def _build_vfwmacc_vv_lines(context) -> list[str]:
 # ============================================================================
 
 def _build_whole_register_move_lines(context) -> list[str]:
-    """Copy aligned whole register groups, independently of vl and vtype."""
     insn = context.instruction
-    allocator = context.layout
-    new_label = context.new_label
-    lines = []
-
-    operands = insn.operands
-    if len(operands) < 2:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = operands[0]
-    vs2 = operands[1]
-
-    vd_num = _parse_vector_register_number(vd)
-    vs2_num = _parse_vector_register_number(vs2)
-
-    registers = {"vmv1r.v": 1, "vmv2r.v": 2, "vmv4r.v": 4}[insn.opcode]
-    if (
-        vd_num % registers or vs2_num % registers
-        or vd_num + registers > 32 or vs2_num + registers > 32
-    ):
-        raise ValueError(
-            f"{insn.opcode} requires aligned groups of {registers} registers: {vd}, {vs2}"
-        )
-
-    dst_offset = allocator.get_offset(vd)
-    src_offset = allocator.get_offset(vs2)
-    total_bytes = registers * allocator.vreg_size
-
-    # whole-register move 只有向量输入输出，但这里同样迁到 allocator，
-    # 这样整份文件就不再混用“有的 handler 动态分配、有的手写 t0-t3"两套风格。
+    vd, vs2 = insn.operands
+    total = int(insn.opcode[3]) * context.layout.vreg_size
     temps = context.temp_register_allocator
-    remaining_bytes_reg = temps.alloc_gpr()
-    src_addr_reg = temps.alloc_gpr()
-    value_reg = temps.alloc_gpr()
-    dst_addr_reg = temps.alloc_gpr()
-
-    lines.append(f"    # {insn.opcode}: copy {vs2}-v{vs2_num + registers - 1} -> {vd}-v{vd_num + registers - 1}")
-    lines.append("    # 这是 whole-register move，不依赖 vl，按完整物理寄存器字节块复制")
-    lines.append(f"    li      {remaining_bytes_reg}, {total_bytes}    # 需要复制的总字节数")
-
-    loop_label = new_label(insn.opcode.replace('.', '_'))
-    lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {remaining_bytes_reg}, {loop_label}_end")
-    lines.append(f"    addi    {remaining_bytes_reg}, {remaining_bytes_reg}, -8          # 以 8 字节为单位倒序复制，避免额外比较")
-
-    lines.append(f"    li      {src_addr_reg}, {src_offset}")
-    lines.append(f"    add     {src_addr_reg}, t6, {src_addr_reg}")
-    lines.append(f"    add     {src_addr_reg}, {src_addr_reg}, {remaining_bytes_reg}")
-    lines.append(f"    ld      {value_reg}, 0({src_addr_reg})")
-
-    lines.append(f"    li      {dst_addr_reg}, {dst_offset}")
-    lines.append(f"    add     {dst_addr_reg}, t6, {dst_addr_reg}")
-    lines.append(f"    add     {dst_addr_reg}, {dst_addr_reg}, {remaining_bytes_reg}")
-    lines.append(f"    sd      {value_reg}, 0({dst_addr_reg})")
-
-    lines.append(f"    j       {loop_label}")
-    lines.append(f"{loop_label}_end:")
-
-    return lines
+    remaining, src, dst, value = (temps.alloc_gpr() for _ in range(4))
+    done = context.new_label("whole_move_done")
+    resume = f"{done}_resume"
+    return [
+        *StateAccessEmitter.emit_address(src, "t6", context.layout.get_offset(vs2)).splitlines(),
+        *StateAccessEmitter.emit_address(dst, "t6", context.layout.get_offset(vd)).splitlines(),
+        *_load_state(remaining, "vstart"), f"    bnez    {remaining}, {resume}",
+        f"    li      {remaining}, {total // 8}",
+        *_emit_copy_loop(context, remaining, src, dst, value, 8),
+        f"    j       {done}", f"{resume}:",
+        f"    li      {value}, {total}", f"    bgeu    {remaining}, {value}, {done}",
+        # Whole-register moves interpret vstart in SEW-sized elements.
+        *_load_state(value, "vtype"), f"    srli    {value}, {value}, 3",
+        f"    andi    {value}, {value}, 7", f"    sll     {value}, {remaining}, {value}",
+        f"    li      {remaining}, {total}", f"    bgeu    {value}, {remaining}, {done}",
+        f"    sub     {remaining}, {remaining}, {value}", f"    add     {src}, {src}, {value}",
+        f"    add     {dst}, {dst}, {value}",
+        *_emit_copy_loop(context, remaining, src, dst, value, 1), f"{done}:",
+    ]
 
 
 # ============================================================================
@@ -878,80 +859,33 @@ def _build_whole_register_move_lines(context) -> list[str]:
 # ============================================================================
 
 def _build_vfmv_v_f_lines(context) -> list[str]:
-    """
-    翻译 vfmv.v.f 指令 (将标量浮点复制到所有向量元素)
-
-    格式: vfmv.v.f vd, rs1
-    语义: for i in range(vl): vd[i] = rs1
-
-    QEMU vector_helper.c 语义 (使用 vmv_v_x helper):
-        for (i = env->vstart; i < vl; i++) {
-            vd[i] = rs1;  // 所有元素设置为 rs1
-        }
-    :return: 生成的汇编代码行列表
-    """
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    lines = []
-
-    # 解析操作数: vd, rs1
-    operands = insn.operands
-    if len(operands) < 2:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = operands[0]
-    rs1 = operands[1]
-
-    # 获取偏移量
-    vd_offset = allocator.get_offset(vd)
-    element_size = state.sew // 8
-
-    # 标量源 `rs1` 是浮点寄存器，因此这里只需动态分配地址/循环类 GPR temp 即可。
+    vd, operand = context.instruction.operands
+    scalar = normalize_fpr_name(operand)
+    if scalar is None:
+        raise ValueError(f"Expected a floating-point register, got {operand}")
+    sew = context.state.sew
+    size = sew // 8
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
-    csr_addr_reg = temps.alloc_gpr()
-    element_offset_reg = temps.alloc_gpr()
-    addr_reg = temps.alloc_gpr()
-
-    # 生成注释
-    lines.append(f"    # {insn.opcode}: {vd}[i] = {rs1} for all i")
-
-    # 从 CSR 加载 vl
-    _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
-
-    # 循环体
-    loop_label = new_label("vfmv_v_f")
-    lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
-
-    # 计算元素偏移
-    lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
-    _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
-
-    # 加载标量 rs1
-    # rs1 是浮点寄存器如 fa5
-    # 使用同一个浮点值
-
-    # 计算目标地址
-    lines.append(f"    li      {addr_reg}, {vd_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-
-    # 存储标量值到所有元素
-    # 对于双精度: 复制 fa5 到每个元素
-    if state.sew == 64:
-        lines.append(f"    fsd     {rs1}, 0({addr_reg})")
+    remaining, pointer = temps.alloc_gpr(), temps.alloc_gpr()
+    done = context.new_label("vfmv_broadcast_done")
+    lines = [*_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}"]
+    lines.extend(StateAccessEmitter.emit_address(pointer, "t6", context.layout.get_offset(vd)).splitlines())
+    value = scalar
+    if sew == 16:
+        value, scratch = temps.alloc_gpr(), temps.alloc_gpr()
+        lines.extend(half._read_fp16_scalar(context, value, scratch, scalar))
+        store = "sh"
     else:
-        lines.append(f"    fsw     {rs1}, 0({addr_reg})")
+        store = _get_float_instr("store", sew)
+        if sew == 32:
+            value = temps.alloc_fpr()
+            lines.append(f"    fsgnj.s {value}, {scalar}, {scalar}")
 
-    # 更新循环计数器
-    lines.append(f"    addi    {vl_reg}, {vl_reg}, -1")
-    lines.append(f"    j       {loop_label}")
+    def emit_lane(lane: int) -> list[str]:
+        return [f"    {store:<7} {value}, {lane * size}({pointer})"]
 
-    lines.append(f"{loop_label}_end:")
-
+    lines.extend(_emit_lane_loop(context, remaining, ((pointer, size),), emit_lane, resume_to=done))
+    lines.append(f"{done}:")
     return lines
 
 
@@ -968,12 +902,17 @@ def _build_vfmv_s_f_lines(context) -> list[str]:
 
     sew = context.state.sew
     temps = context.temp_register_allocator
-    addr = temps.alloc_gpr()
+    addr, start = temps.alloc_gpr(), temps.alloc_gpr()
     done = context.new_label("vfmv_s_f_done")
     lines: list[str] = []
+    lines.extend(_load_state(start, "vstart"))
     _emit_load_vl_from_csr(lines, addr, addr)
-    lines.append(f"    beqz    {addr}, {done}")
+    lines.append(f"    bgeu    {start}, {addr}, {done}")
     lines.extend(StateAccessEmitter.emit_address(addr, "t6", context.layout.get_offset(vd)).splitlines())
+    if sew == 16:
+        value, scratch = temps.alloc_gpr(), temps.alloc_gpr()
+        lines.extend(half._read_fp16_scalar(context, value, scratch, scalar))
+        return [*lines, f"    sh      {value}, 0({addr})", f"{done}:"]
     value = scalar
     if sew == 32:
         # fsw alone would transfer the low bits of an invalid NaN box.
@@ -1024,6 +963,12 @@ def _build_vfmv_f_s_lines(context) -> list[str]:
     lines.append(f"    li      {addr_reg}, {vs2_offset}")
     lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
 
+    if state.sew == 16:
+        value = temps.alloc_gpr()
+        return [*lines, f"    lhu     {addr_reg}, 0({addr_reg})",
+                f"    li      {value}, -65536", f"    or      {value}, {value}, {addr_reg}",
+                f"    fmv.d.x {rd}, {value}"]
+
     # 根据 SEW 选择加载指令: SEW=32 → flw, SEW=64 → fld
     load_instr = _get_float_instr('load', state.sew)
     lines.append(f"    {load_instr:<8} {rd}, 0({addr_reg})")
@@ -1069,7 +1014,7 @@ def _build_vmv_v_i_lines(context) -> list[str]:
     # `vmv.v.i` 没有标量寄存器输入，但仍然会用到多个 GPR temp，
     # 统一迁移后可以避免后续同类 handler 继续复制旧写法。
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     csr_addr_reg = temps.alloc_gpr()
     element_offset_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -1078,10 +1023,11 @@ def _build_vmv_v_i_lines(context) -> list[str]:
     lines.append(f"    # {insn.opcode}: {vd}[i] = {signed_imm} for all i")
 
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
 
     loop_label = new_label("vmv_v_i")
     lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
 
     lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
     _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
@@ -1141,7 +1087,8 @@ def _build_vmv_s_x_lines(context) -> list[str]:
     vl_reg = temps.alloc_gpr()
     end_label = context.new_label("vmv_s_x_end")
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=addr_reg)
-    lines.append(f"    beqz    {vl_reg}, {end_label}")
+    lines.extend(_load_state(addr_reg, "vstart"))
+    lines.append(f"    bgeu    {addr_reg}, {vl_reg}, {end_label}")
 
     # 计算目标地址 (元素 0)
     lines.append(f"    li      {addr_reg}, {vd_offset}")
@@ -1194,7 +1141,7 @@ def _build_vmv_v_x_lines(context) -> list[str]:
     # 分配所有临时寄存器，避免与 rs1 冲突
     temps = context.temp_register_allocator
     val_reg = temps.alloc_gpr()
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     csr_addr_reg = temps.alloc_gpr()
     element_offset_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -1204,10 +1151,11 @@ def _build_vmv_v_x_lines(context) -> list[str]:
 
     # 显式传入寄存器，避免覆盖 val_reg
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
 
     loop_label = new_label("vmv_v_x")
     lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
 
     lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
     _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
@@ -1243,6 +1191,8 @@ def _build_vfredusum_vs_lines(context) -> list[str]:
         vd[0] = accum + vs2[0];  // vs2[0] 是初始值
     :return: 生成的汇编代码行列表
     """
+    if context.state.sew == 16:
+        return half._build_fp16_reduction_lines(context, operation="add")
     insn = context.instruction
     state = context.state
     allocator = context.layout
@@ -1343,12 +1293,14 @@ def _build_vfredosum_vs_lines(context) -> list[str]:
     insn = context.instruction
     vd, vs2, vs1 = insn.operands[:3]
     sew = context.state.sew
+    operation = {"vfredmin.vs": "min", "vfredmax.vs": "max"}.get(insn.opcode, "add")
+    if sew == 16:
+        return half._build_fp16_reduction_lines(context, operation=operation)
     widening = insn.opcode.startswith("vfw")
     accumulator_sew = 2 * sew if widening else sew
     load = _get_float_instr("load", sew)
     load_seed = _get_float_instr("load", accumulator_sew)
     store = _get_float_instr("store", accumulator_sew)
-    operation = {"vfredmin.vs": "min", "vfredmax.vs": "max"}.get(insn.opcode, "add")
     combine = _get_float_instr(operation, accumulator_sew)
     temps = context.temp_register_allocator
     remaining, pointer = temps.alloc_gpr(), temps.alloc_gpr()
@@ -1403,7 +1355,7 @@ def _build_vfwadd_wv_lines(context) -> list[str]:
 
     return [
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
-        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=value if sew == 16 else None),
+        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=value if sew == 16 else None, resume_to=done),
         f"{done}:",
     ]
 
@@ -1413,6 +1365,8 @@ def _build_fp_to_narrow_or_integer_lines(context) -> list[str]:
     vd, vs2 = insn.operands[:2]
     size = context.state.sew // 8
     narrow = insn.opcode == "vfncvt.f.f.w"
+    if size == 2:
+        return half._build_fp16_lines(context) if narrow else half._build_fp16_to_int_lines(context)
     source_size = 8 if narrow else size
     temps = context.temp_register_allocator
     remaining, fp = temps.alloc_gpr(), temps.alloc_fpr()
@@ -1432,7 +1386,7 @@ def _build_fp_to_narrow_or_integer_lines(context) -> list[str]:
 
     return [
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
-        *_emit_lane_loop(context, remaining, steps, emit_lane), f"{done}:",
+        *_emit_lane_loop(context, remaining, steps, emit_lane, resume_to=done), f"{done}:",
     ]
 
 
@@ -1503,7 +1457,7 @@ def _build_vadd_vx_lines(context) -> list[str]:
     add_instr = _get_int_instr(sew, 'add')
 
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     csr_addr_reg = temps.alloc_gpr()
     element_offset_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -1516,10 +1470,11 @@ def _build_vadd_vx_lines(context) -> list[str]:
     lines.append(f"    mv      {val_reg}, {rs1}")
 
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
 
     loop_label = new_label("vadd_vx")
     lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
 
     # 计算元素偏移
     lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
@@ -1561,67 +1516,26 @@ def _build_vadd_vx_lines(context) -> list[str]:
 # ============================================================================
 
 def _build_vid_v_lines(context) -> list[str]:
-    """
-    翻译 vid.v 指令 (向量索引生成)
-
-    格式: vid.v vd
-    语义: vd[i] = i
-
-    翻译为标量循环:
-        for i in range(vl):  # vl 从 CSR 动态读取
-            store vd[i] = i
-    :return: 生成的汇编代码行列表
-    """
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    lines = []
-
-    operands = insn.operands
-    if len(operands) < 1:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = operands[0]
-
-    vd_offset = allocator.get_offset(vd)
-    sew = state.sew
-    element_size = sew // 8
-    store_instr = _get_int_instr(sew, 'store')
-
+    size = context.state.sew // 8
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
-    csr_addr_reg = temps.alloc_gpr()
-    element_offset_reg = temps.alloc_gpr()
-    addr_reg = temps.alloc_gpr()
-    idx_reg = temps.alloc_gpr()
+    remaining, pointer, index, value = (temps.alloc_gpr() for _ in range(4))
+    done = context.new_label("vid_v_done")
+    vd = context.instruction.operands[0]
 
-    lines.append(f"    # {insn.opcode}: {vd}[i] = i")
+    def emit_lane(lane: int) -> list[str]:
+        store = _STORE[size]
+        if lane == 0:
+            return [f"    {store:<7} {index}, 0({pointer})"]
+        return [f"    addi    {value}, {index}, {lane}",
+                f"    {store:<7} {value}, {lane * size}({pointer})"]
 
-    _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
-
-    loop_label = new_label("vid_v")
-    lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
-
-    # 保存索引值 i = vl_reg - 1
-    lines.append(f"    addi    {idx_reg}, {vl_reg}, -1           # {idx_reg} = i = vl - 1")
-    # 计算字节偏移: i * element_size
-    lines.append(f"    addi    {element_offset_reg}, {vl_reg}, -1")
-    _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
-
-    # 存储 vd[i] = i
-    lines.append(f"    li      {addr_reg}, {vd_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {element_offset_reg}")
-    lines.append(f"    {store_instr:<7} {idx_reg}, 0({addr_reg})          # {vd}[i] = i")
-
-    lines.append(f"    addi    {vl_reg}, {vl_reg}, -1")
-    lines.append(f"    j       {loop_label}")
-
-    lines.append(f"{loop_label}_end:")
-
-    return lines
+    return [
+        *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}",
+        *StateAccessEmitter.emit_address(pointer, "t6", context.layout.get_offset(vd)).splitlines(),
+        f"    li      {index}, 0",
+        *_emit_lane_loop(context, remaining, ((pointer, size), (index, 1)), emit_lane, scratch=value, resume_to=done),
+        f"{done}:",
+    ]
 
 
 # ============================================================================
@@ -1629,116 +1543,23 @@ def _build_vid_v_lines(context) -> list[str]:
 # ============================================================================
 
 def _build_vfncvt_f_xu_w_lines(context) -> list[str]:
-    """
-    翻译 vfncvt.f.xu.w 指令 (narrowing 无符号整数 -> 浮点)
-
-    格式: vfncvt.f.xu.w vd, vs2
-    语义: vd[i] = float(vs2[i]) (输入 SEW*2 无符号整数, 输出 SEW 浮点)
-
-    翻译为标量循环:
-        for i in range(vl):
-            temp = load uint64(vs2[i])    # ld
-            fpr = fcvt.s.lu(temp)         # 64-bit uint -> 32-bit float
-            store float32(vd[i]) = fpr    # fsw
-
-    当前支持范围: e64 -> e32 (SEW=32)
-    :return: 生成的汇编代码行列表
-    """
-    insn = context.instruction
-    state = context.state
-    allocator = context.layout
-    new_label = context.new_label
-    lines = []
-
-    operands = insn.operands
-    if len(operands) < 2:
-        raise InstructionValidationError(insn, f"Invalid operands for {insn.opcode}: {insn.op_str}")
-
-    vd = operands[0]
-    vs2 = operands[1]
-
-    output_sew = state.sew
-    input_sew = output_sew * 2
-
-    if output_sew != 32:
-        raise ValueError(
-            f"vfncvt.f.xu.w 当前仅支持输出 SEW=32 (e64 -> e32), "
-            f"实际为 SEW={state.sew}"
-        )
-
-    vd_offset = allocator.get_offset(vd)
-    vs2_offset = allocator.get_offset(vs2)
-
-    src_element_size = input_sew // 8     # 8 bytes (ld)
-    dst_element_size = output_sew // 8    # 4 bytes (fsw)
-
+    if context.state.sew == 16:
+        return half._build_fp16_lines(context)
+    vd, vs2 = context.instruction.operands[:2]
     temps = context.temp_register_allocator
-    vl_reg = temps.alloc_gpr()
-    csr_addr_reg = temps.alloc_gpr()
-    src_offset_reg = temps.alloc_gpr()
-    dst_offset_reg = temps.alloc_gpr()
-    addr_reg = temps.alloc_gpr()
-    int_val_reg = temps.alloc_gpr()
-    float_val_fpr = temps.alloc_fpr()
+    remaining, value = temps.alloc_gpr(), temps.alloc_gpr()
+    fp = temps.alloc_fpr()
+    setup, steps, address = _lane_addresses(context, ((vd, 4), (vs2, 8)))
+    done = context.new_label("uint_narrow_done")
 
-    lines.append(f"# vfncvt.f.xu.w {vd}, {vs2} (scalar mode)")
-    lines.append(f"# Semantic: {vd}[i] = float({vs2}[i]), e{input_sew} -> e{output_sew}")
-    lines.append("")
+    def emit_lane(lane: int) -> list[str]:
+        return [f"    ld      {value}, {address(vs2, 8, lane)}",
+                f"    fcvt.s.lu {fp}, {value}", f"    fsw     {fp}, {address(vd, 4, lane)}"]
 
-    _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
-    lines.append("")
-
-    loop_label = new_label("vfncvt")
-    lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
-    lines.append("")
-
-    # 计算源偏移 (unsigned int 宽度)
-    lines.append("    # 计算源偏移 (uint64)")
-    lines.append(f"    addi    {src_offset_reg}, {vl_reg}, -1")
-    skip_label = _maybe_emit_mask_skip_guard(
-        lines=lines, insn=insn, new_label=new_label,
-        element_index_reg=src_offset_reg,
-        mask_chunk_reg=addr_reg, shift_reg=csr_addr_reg,
-        label_prefix="vfncvt_mask_skip",
-    )
-    _emit_element_shift(lines, src_element_size, shift_reg=src_offset_reg)
-
-    # 计算目标偏移 (float 宽度)
-    lines.append("    # 计算目标偏移 (float32)")
-    lines.append(f"    addi    {dst_offset_reg}, {vl_reg}, -1")
-    _emit_element_shift(lines, dst_element_size, shift_reg=dst_offset_reg)
-
-    # 加载 unsigned int 源
-    lines.append("")
-    lines.append(f"    # 加载 {vs2}[i] (uint64)")
-    lines.append(f"    li      {csr_addr_reg}, {vs2_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {src_offset_reg}")
-    lines.append(f"    ld      {int_val_reg}, 0({addr_reg})")
-
-    # 转换为 float (32-bit)
-    lines.append("")
-    lines.append(f"    # 转换为 float32 (fcvt.s.lu)")
-    lines.append(f"    fcvt.s.lu {float_val_fpr}, {int_val_reg}")
-
-    # 存储 float 结果
-    lines.append("")
-    lines.append(f"    # 写回 {vd}[i] (float32)")
-    lines.append(f"    li      {csr_addr_reg}, {vd_offset}")
-    lines.append(f"    add     {addr_reg}, t6, {csr_addr_reg}")
-    lines.append(f"    add     {addr_reg}, {addr_reg}, {dst_offset_reg}")
-    lines.append(f"    fsw     {float_val_fpr}, 0({addr_reg})")
-
-    lines.append("")
-    if skip_label is not None:
-        lines.append(f"{skip_label}:")
-    lines.append(f"    addi    {vl_reg}, {vl_reg}, -1")
-    lines.append(f"    j       {loop_label}")
-    lines.append("")
-    lines.append(f"{loop_label}_end:")
-
-    return lines
+    return [
+        *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
+        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=value, resume_to=done), f"{done}:",
+    ]
 
 
 def _build_vslideup_vi_lines(context) -> list[str]:
@@ -1763,7 +1584,7 @@ def _build_vslideup_vi_lines(context) -> list[str]:
         context, remaining, src, dst, value, size,
         pack_words=not masked and size < 8 and byte_offset % 8 == 0,
         mask_offset=context.layout.get_offset("v0") if masked else None,
-        mask_start=offset,
+        mask_start=offset, resume_to=done,
     ))
     lines.append(f"{done}:")
     return lines
@@ -1821,6 +1642,12 @@ def _build_integer_lines(context) -> list[str]:
                       f"    add     {pointer}, t6, {pointer}"))
     if masked:
         lines.append(f"    add     {mask_ptr}, t6, zero")
+    else:
+        packed = sew < 64 and op in ("vand.vi", "vor.vv", "vsll.vi", "vsrl.vi", "vsrl.vx")
+        lines.extend(_resume_unmasked(
+            context, vl, tuple((ptr, size) for ptr, _, size in pointers), value, f"{loop}_end",
+            resume_at=f"{loop}_remainder" if packed else None,
+        ))
     if not masked and accumulate:
         unroll = 8
         value_next, rhs_next = (temps.alloc_gpr() for _ in range(2))
@@ -1847,7 +1674,7 @@ def _build_integer_lines(context) -> list[str]:
         lines.extend((f"    addi    {vl}, {vl}, {-unroll}", f"    li      {rhs}, {unroll}",
                       f"    bgeu    {vl}, {rhs}, {loop}_unrolled",
                       f"{loop}_remainder:", f"    beqz    {vl}, {loop}_end"))
-    if not masked and sew < 64 and op in ("vand.vi", "vor.vv", "vsll.vi", "vsrl.vi", "vsrl.vx"):
+    if not masked and packed:
         # State slots are aligned; lane masks prevent shifts crossing elements.
         # The scalar remainder touches only active bytes when vl is not a word.
         lanes = 64 // sew
@@ -1894,12 +1721,21 @@ def _build_integer_lines(context) -> list[str]:
                       f"    beqz    {vl}, {loop}_end"))
     # Forward traversal preserves legal overlapping widening sources.
     if masked:
-        lines.extend((f"{loop}_mask_chunk:", f"    li      {scratch}, 64",
-                      f"    mv      {index}, {vl}",
-                      f"    bleu    {vl}, {scratch}, {loop}_mask_length",
-                      f"    li      {index}, 64", f"{loop}_mask_length:",
-                      f"    sub     {vl}, {vl}, {index}", f"    ld      {mask}, 0({mask_ptr})",
-                      f"    addi    {mask_ptr}, {mask_ptr}, 8"))
+        steps = tuple((ptr, size) for ptr, _, size in pointers)
+        lines.extend([
+            *_load_state(index, "vstart"), f"    beqz    {index}, {loop}_mask_chunk",
+            f"    bgeu    {index}, {vl}, {loop}_end", f"    sub     {vl}, {vl}, {index}",
+            *_advance_pointers(steps, index, scratch),
+            f"    srli    {scratch}, {index}, 6", f"    slli    {scratch}, {scratch}, 3",
+            f"    add     {mask_ptr}, {mask_ptr}, {scratch}", f"    ld      {mask}, 0({mask_ptr})",
+            f"    andi    {index}, {index}, 63", f"    srl     {mask}, {mask}, {index}",
+            f"    li      {scratch}, 64", f"    sub     {index}, {scratch}, {index}",
+            f"    j       {loop}_mask_count", f"{loop}_mask_chunk:",
+            f"    ld      {mask}, 0({mask_ptr})", f"    li      {index}, 64", f"{loop}_mask_count:",
+            f"    bgeu    {vl}, {index}, {loop}_mask_length", f"    mv      {index}, {vl}",
+            f"{loop}_mask_length:", f"    sub     {vl}, {vl}, {index}",
+            f"    addi    {mask_ptr}, {mask_ptr}, 8",
+        ])
     lines.append(f"{loop}:")
     branchless_add = masked and op == "vadd.vi"
     skip = context.new_label("integer_mask_skip") if masked and not branchless_add else None
@@ -1973,6 +1809,8 @@ def _build_vmseq_vi_lines(context) -> list[str]:
     load = _get_int_instr(state.sew, 'load')
     loop = context.new_label("vmseq_vi")
     lines = [f"    # {insn.opcode} {insn.op_str}"]
+    lines.extend(_load_state(scratch, "vstart"))
+    lines.append(f"    bnez    {scratch}, {loop}_resume")
     _emit_load_vl_from_csr(lines, vl, dst)
     lines.extend((f"    beqz    {vl}, {loop}_end",
                   f"    li      {src}, {layout.get_offset(vs2)}", f"    add     {src}, t6, {src}",
@@ -2014,59 +1852,43 @@ def _build_vmseq_vi_lines(context) -> list[str]:
                   f"    and     {result}, {result}, {scratch}", f"    or      {result}, {result}, {value}",
                   f"    slli    {bit}, {bit}, 1", f"    addi    {src}, {src}, {size}",
                   f"    addi    {vl}, {vl}, -1", f"    bnez    {vl}, {loop}_bit",
-                  f"    sb      {result}, 0({dst})", f"{loop}_end:"))
+                  f"    sb      {result}, 0({dst})", f"    j       {loop}_end", f"{loop}_resume:"))
+    resume_context = replace(context, temp_register_allocator=TempRegisterAllocator(insn, reserved_gprs=("t6",)))
+    lines.extend(mask._build_compare_lines(resume_context))
+    lines.append(f"{loop}_end:")
     return lines
 
 
 def _build_float_conversion_lines(context) -> list[str]:
-    insn, state, layout = context.instruction, context.state, context.layout
+    insn, state = context.instruction, context.state
     widening = insn.opcode == "vfwcvt.f.f.v"
-    if state.sew not in ((16, 32) if widening else (32, 64)):
-        raise ValueError(f"{insn.opcode} does not support SEW={state.sew}")
-    destination_sew = state.sew * 2 if widening else state.sew
+    if state.sew == 16 and not widening:
+        return half._build_fp16_lines(context)
     vd, vs2 = insn.operands[:2]
-    _validate_vector_groups(context, destination_sew, ((vs2, state.sew),))
+    size = state.sew // 8
+    result_size = size * 2 if widening else size
     temps = context.temp_register_allocator
-    vl, src, dst, value = (temps.alloc_gpr() for _ in range(4))
-    masked = uses_explicit_v0_mask(insn)
-    if masked:
-        index, mask, scratch = (temps.alloc_gpr() for _ in range(3))
-    half = widening and state.sew == 16
-    if half:
+    remaining, value = temps.alloc_gpr(), temps.alloc_gpr()
+    setup, steps, address = _lane_addresses(context, ((vd, result_size), (vs2, size)))
+    widening_half = widening and size == 2
+    if widening_half:
         sign, exponent, fraction = (temps.alloc_gpr() for _ in range(3))
     else:
         fp = temps.alloc_fpr()
-    lines = [f"    # {insn.opcode} {insn.op_str}"]
-    _emit_load_vl_from_csr(lines, vl, dst)
-    loop = context.new_label("float_convert")
-    lines.append(f"    beqz    {vl}, {loop}_end")
-    for pointer, register in ((src, vs2), (dst, vd)):
-        lines.extend((f"    li      {pointer}, {layout.get_offset(register)}",
-                      f"    add     {pointer}, t6, {pointer}"))
-    if masked:
-        lines.append(f"    li      {index}, 0")
-    lines.append(f"{loop}:")
-    skip = (_maybe_emit_mask_skip_guard(lines, insn, context.new_label, index, mask, scratch,
-                                       "convert_mask_skip") if masked else None)
-    if half:
-        lines.append(f"    lhu     {value}, 0({src})")
-        _emit_fp16_to_fp32(lines, context.new_label, value, sign, exponent, fraction)
-    elif widening:
-        lines.extend((f"    flw     {fp}, 0({src})", f"    fcvt.d.s {fp}, {fp}"))
-    else:
-        conversion = "fcvt.s.w" if state.sew == 32 else "fcvt.d.l"
-        lines.extend((
-            f"    {_get_int_instr(state.sew, 'load'):<7} {value}, 0({src})",
-            f"    {conversion} {fp}, {value}",
-        ))
-    if half:
-        lines.append(f"    sw      {value}, 0({dst})")
-    else:
-        lines.append(f"    {_get_float_instr('store', destination_sew):<7} {fp}, 0({dst})")
-    if skip:
-        lines.append(f"{skip}:")
-        lines.append(f"    addi    {index}, {index}, 1")
-    lines.extend((f"    addi    {src}, {src}, {state.sew // 8}",
-                  f"    addi    {dst}, {dst}, {destination_sew // 8}",
-                  f"    addi    {vl}, {vl}, -1", f"    bnez    {vl}, {loop}", f"{loop}_end:"))
-    return lines
+    done = context.new_label("float_convert_done")
+
+    def emit_lane(lane: int) -> list[str]:
+        src, dst = address(vs2, size, lane), address(vd, result_size, lane)
+        if widening_half:
+            lines = [f"    lhu     {value}, {src}"]
+            _emit_fp16_to_fp32(lines, context.new_label, value, sign, exponent, fraction)
+            return [*lines, f"    sw      {value}, {dst}"]
+        if widening:
+            return [f"    flw     {fp}, {src}", f"    fcvt.d.s {fp}, {fp}", f"    fsd     {fp}, {dst}"]
+        load, convert, store = ("lw", "fcvt.s.w", "fsw") if size == 4 else ("ld", "fcvt.d.l", "fsd")
+        return [f"    {load:<7} {value}, {src}", f"    {convert} {fp}, {value}", f"    {store:<7} {fp}, {dst}"]
+
+    return [
+        *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
+        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=value, resume_to=done), f"{done}:",
+    ]

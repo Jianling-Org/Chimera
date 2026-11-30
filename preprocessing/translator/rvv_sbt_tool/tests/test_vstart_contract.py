@@ -106,17 +106,22 @@ def _reject(tmp_path: Path, riscv_tools, backend, command, start, vl, through_cs
     assert result.returncode == 0 and result.stdout == "P", (result.stdout, result.stderr)
 
 
-@pytest.mark.parametrize("backend", ["scalar", "conservative", "wide"])
+@pytest.mark.parametrize("backend", ["conservative", "wide"])
 @pytest.mark.parametrize("start,vl", [(1, 0), (1, 8), (3, 8), (8, 8), (9, 8)])
 def test_nonzero_vstart_rejects_without_mutating_state(tmp_path, riscv_tools, backend, start, vl):
     _reject(tmp_path, riscv_tools, backend, "vadd.vv v8,v16,v24", start, vl)
 
 
-@pytest.mark.parametrize("backend", ["scalar", "conservative", "wide"])
+@pytest.mark.parametrize("backend", ["conservative", "wide"])
 @pytest.mark.parametrize("command", ["vadd.vv v8,v16,v24,v0.t", "vle32.v v8,(a0)",
                                       "vse32.v v8,(a0)", "vmv1r.v v8,v16"])
 def test_guest_csr_writes_cannot_bypass_guard_before_side_effects(tmp_path, riscv_tools, backend, command):
     _reject(tmp_path, riscv_tools, backend, command, 3, 8, through_csr=True)
+
+
+@pytest.mark.parametrize("command", ["vcpop.m a4,v16", "vcompress.vm v8,v16,v24", "vredsum.vs v8,v16,v24"])
+def test_scalar_rejects_vstart_on_instructions_requiring_zero(tmp_path, riscv_tools, command):
+    _reject(tmp_path, riscv_tools, "scalar", command, 3, 8, through_csr=True)
 
 
 @pytest.mark.parametrize("backend", ["scalar", "conservative", "wide"])
@@ -144,10 +149,12 @@ def test_guard_clobber_and_state_effects_are_declared(dispatcher):
     plan = backend.plan(context)
     result = backend.lower(context, plan)
     assert result.status is LoweringStatus.LOWERED
-    assert plan.spec.vstart_policy is VStartPolicy.REQUIRE_ZERO
+    expected = VStartPolicy.ARCHITECTURAL if dispatcher is ScalarDispatcher else VStartPolicy.REQUIRE_ZERO
+    assert plan.spec.vstart_policy is expected
     assert "vstart" in result.state_reads and "vstart" in result.state_writes
-    guard_register = result.assembly_lines[0].strip().split()[1].rstrip(",")
-    assert guard_register in result.clobbered_gprs
+    instructions = [line.split() for line in result.assembly_lines if line.strip() and not line.lstrip().startswith("#")]
+    first_temporary = instructions[0][1].rstrip(",")
+    assert first_temporary in result.clobbered_gprs
 
 
 def test_general_verify_oracle_uses_zero_vstart_precondition():

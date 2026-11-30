@@ -32,6 +32,7 @@ from riscv.extensions.rvv.backends.scalar.support import (
     _emit_lane_loop,
     _lane_addresses,
     _load_state,
+    _resume_unmasked,
     _parse_vector_register_number,
     _maybe_emit_mask_skip_guard,
     _validate_vector_groups,
@@ -184,8 +185,10 @@ def _build_whole_register_memory_lines(context) -> list[str]:
     slot, value, guest, remaining = (temps.alloc_gpr() for _ in range(4))
     narrow = context.new_label("whole_reg_narrow")
     bytewise, done = f"{narrow}_byte", f"{narrow}_done"
+    resume = f"{narrow}_resume"
     lines = StateAccessEmitter.emit_address(slot, "t6", layout.get_offset(insn.operands[0])).splitlines()
     lines.extend([
+        *_load_state(remaining, "vstart"), f"    bnez    {remaining}, {resume}",
         f"    andi    {value}, {guest_base}, 7",
         f"    bnez    {value}, {narrow}",
     ])
@@ -224,6 +227,15 @@ def _build_whole_register_memory_lines(context) -> list[str]:
     lines.extend(_emit_copy_loop(context, remaining, src, dst, value, 4))
     lines.extend([f"    j       {done}", f"{bytewise}:", f"    li      {remaining}, {total_bytes}"])
     lines.extend(_emit_copy_loop(context, remaining, src, dst, value, 1))
+    element_bytes = 1 if is_store else int(insn.opcode.split("e")[1].removesuffix(".v")) // 8
+    lines.extend([
+        f"    j       {done}", f"{resume}:",
+        f"    li      {value}, {total_bytes // element_bytes}", f"    bgeu    {remaining}, {value}, {done}",
+        f"    slli    {value}, {remaining}, {element_bytes.bit_length() - 1}",
+        f"    add     {guest}, {value}, {guest_base}", f"    add     {slot}, {slot}, {value}",
+        f"    li      {remaining}, {total_bytes}", f"    sub     {remaining}, {remaining}, {value}",
+        *_emit_copy_loop(context, remaining, src, dst, value, 1),
+    ])
     lines.append(f"{done}:")
     return lines
 
@@ -244,6 +256,10 @@ def _build_vlm_v_lines(context) -> list[str]:
         f"    mv      {src}, {base}",
     ])
     lines.extend(StateAccessEmitter.emit_address(dst, "t6", context.layout.get_offset(insn.operands[0])).splitlines())
+    ready = f"{done}_copy"
+    lines.extend([*_load_state(value, "vstart"), f"    beqz    {value}, {ready}",
+                  f"    bgeu    {value}, {remaining}, {done}", f"    sub     {remaining}, {remaining}, {value}",
+                  f"    add     {src}, {src}, {value}", f"    add     {dst}, {dst}, {value}", f"{ready}:"])
     lines.extend(_emit_copy_loop(context, remaining, src, dst, value, 1))
     lines.append(f"{done}:")
     return lines
@@ -272,12 +288,13 @@ def _build_narrow_memory_lines(context, *, eew: int, is_store: bool, is_strided:
         ]
 
     if stride is None:
-        lines.extend(_emit_lane_loop(context, remaining, ((guest, size), (slot, size)), emit_lane, scratch=value))
+        lines.extend(_emit_lane_loop(context, remaining, ((guest, size), (slot, size)), emit_lane,
+                                     scratch=value, resume_to=done))
     else:
         lines.extend(_emit_forward_loop(
             context, remaining, emit_lane(0), ((guest, stride), (slot, size)),
             mask_offset=context.layout.get_offset("v0") if uses_explicit_v0_mask(insn) else None,
-            scratch=value,
+            scratch=value, resume_to=done,
         ))
     lines.append(f"{done}:")
     return lines
@@ -319,7 +336,7 @@ def _build_indexed_load_lines(context, *, index_eew: int, fields: int = 1) -> li
 
     return [
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
-        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=value), f"{done}:",
+        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=value, resume_to=done), f"{done}:",
     ]
 
 
@@ -370,7 +387,7 @@ def _emit_vle_v(
     # - 如果继续硬编码这些寄存器为地址或数据 temp，
     #   会在块内部先把真实的 base address 覆盖掉。
     temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     csr_addr_reg = temps.alloc_gpr()
     element_offset_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -388,8 +405,9 @@ def _emit_vle_v(
     lines.append(f"    # {insn.opcode}: {vd} = mem[{rs1}]")
 
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
     loop_label = new_label(insn.opcode.replace('.', '_'))
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
     lines.append(f"    mv      {element_offset_reg}, {vl_reg}")
     _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
     lines.extend((f"    li      {csr_addr_reg}, {vd_offset}",
@@ -411,7 +429,7 @@ def _emit_vle_v(
                   f"    {store_instr:<7} {data_reg}, 0({csr_addr_reg})"))
     if skip_label:
         lines.append(f"{skip_label}:")
-    lines.extend((f"    bnez    {vl_reg}, {loop_label}", f"{loop_label}_end:"))
+    lines.extend((f"    bgtu    {vl_reg}, {start_reg}, {loop_label}", f"{loop_label}_end:"))
 
     return lines
 
@@ -481,7 +499,7 @@ def _emit_vse_v(
     # `vse*` 也存在同样的问题：`rs1` 完全可能是某个 `t*`，
     # 因此地址寄存器和数据寄存器都必须动态选择。
     temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     csr_addr_reg = temps.alloc_gpr()
     element_offset_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -499,8 +517,9 @@ def _emit_vse_v(
     lines.append(f"    # {insn.opcode}: mem[{rs1}] = {vs3}")
 
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=csr_addr_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
     loop_label = new_label(insn.opcode.replace('.', '_'))
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
     lines.append(f"    mv      {element_offset_reg}, {vl_reg}")
     _emit_element_shift(lines, element_size, shift_reg=element_offset_reg)
     lines.extend((f"    li      {csr_addr_reg}, {vs3_offset}",
@@ -522,7 +541,7 @@ def _emit_vse_v(
                   f"    {store_instr:<7} {data_reg}, 0({addr_reg})"))
     if skip_label:
         lines.append(f"{skip_label}:")
-    lines.extend((f"    bnez    {vl_reg}, {loop_label}", f"{loop_label}_end:"))
+    lines.extend((f"    bgtu    {vl_reg}, {start_reg}, {loop_label}", f"{loop_label}_end:"))
 
     return lines
 
@@ -639,7 +658,7 @@ def _emit_vlse_v(
     # - 避免把 `rs1` / `rs2` 自己拿来当中间值；
     # - 同时尽量复用地址寄存器，压低 scratch 数量。
     temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     data_reg = temps.alloc_gpr()
     index_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -649,11 +668,12 @@ def _emit_vlse_v(
 
     # 从 CSR 加载 vl
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=data_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
 
     # 循环体
     loop_label = new_label(insn.opcode.replace('.', '_'))
     lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
 
     # 计算元素索引 i = t0 - 1
     lines.append(f"    addi    {index_reg}, {vl_reg}, -1")
@@ -744,7 +764,7 @@ def _emit_vsse_v(
     # - base / stride 很可能落在 `t*`；
     # - 如果内部继续硬编码 `t3/t4/t5`，就会破坏原始语义寄存器。
     temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     data_reg = temps.alloc_gpr()
     index_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -754,11 +774,12 @@ def _emit_vsse_v(
 
     # 从 CSR 加载 vl
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=data_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
 
     # 循环体
     loop_label = new_label(insn.opcode.replace('.', '_'))
     lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
 
     # 计算元素索引
     lines.append(f"    addi    {index_reg}, {vl_reg}, -1")
@@ -899,6 +920,7 @@ def _build_segment_lines(context, *, eew: int, fields: int, is_strided: bool, is
         # The compact byte loop uses the vector pointer as its end test.
         loop = context.new_label("vlseg4e8_v")
         lines.extend([
+            *_resume_unmasked(context, remaining, ((src, 4), (dst, 1)), value, done),
             f"    add     {remaining}, {dst}, {remaining}",
             f"{loop}:", *emit_lane(0),
             f"    addi    {src}, {src}, 4",
@@ -907,13 +929,13 @@ def _build_segment_lines(context, *, eew: int, fields: int, is_strided: bool, is
         ])
     elif fields == 3 and rs2 is None:
         lines.extend(_emit_lane_loop(
-            context, remaining, ((src, fields * size), (dst, size)), emit_lane, scratch=value,
+            context, remaining, ((src, fields * size), (dst, size)), emit_lane, scratch=value, resume_to=done,
         ))
     else:
         src_step = rs2 if rs2 is not None else fields * size
         lines.extend(_emit_forward_loop(
             context, remaining, emit_lane(0), ((src, src_step), (dst, size)),
-            mask_offset=mask_offset, scratch=value,
+            mask_offset=mask_offset, scratch=value, resume_to=done,
         ))
     lines.append(f"{done}:")
     return lines
@@ -952,7 +974,7 @@ def _emit_vsseg2_v(
 
     # segmented store 的寄存器压力略高，但仍然可以通过复用 temp 保持在一个较小集合内。
     temps = TempRegisterAllocator(insn, reserved_gprs=("t6",))
-    vl_reg = temps.alloc_gpr()
+    vl_reg, start_reg = temps.alloc_gpr(), temps.alloc_gpr()
     index_reg = temps.alloc_gpr()
     temp_reg = temps.alloc_gpr()
     addr_reg = temps.alloc_gpr()
@@ -965,10 +987,11 @@ def _emit_vsseg2_v(
     lines.append("    # segment 0 / segment 1 分别从相邻的两个向量寄存器组取值")
 
     _emit_load_vl_from_csr(lines, vl_reg=vl_reg, addr_reg=temp_reg)
+    lines.extend(_load_state(start_reg, "vstart"))
 
     loop_label = new_label(insn.opcode.replace('.', '_'))
     lines.append(f"{loop_label}:")
-    lines.append(f"    beqz    {vl_reg}, {loop_label}_end")
+    lines.append(f"    bleu    {vl_reg}, {start_reg}, {loop_label}_end")
 
     lines.append(f"    addi    {index_reg}, {vl_reg}, -1          # {index_reg} = i")
     skip_label = _maybe_emit_mask_skip_guard(

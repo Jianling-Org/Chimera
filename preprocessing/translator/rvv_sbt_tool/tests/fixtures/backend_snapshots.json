@@ -19,8 +19,8 @@
   },
   "normalized_assembly": {
     "scalar-e32m1": {
-      "line_count": 54,
-      "sha256": "b3ce5403322b400cf302bffed7de7f7eda18fb2a05f69f1d556fafe6108a967d"
+      "line_count": 53,
+      "sha256": "7b911eaca47e1d22b839fece1ec12f3e45a34a826df3f0ae9d271a1da5e52bc8"
     },
     "rvv256-wide-e32m1": {
       "line_count": 42,

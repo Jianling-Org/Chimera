@@ -565,9 +565,8 @@ def test_vfmv_f_s_inline():
     assert 'vfmv.f.s' in output
     assert 'fld' in output  # SEW=64 → fld (双精度浮点加载)
     assert 'fa0' in output
-    assert all(line.startswith('.L_vstart_zero_loop_')
-               for line in output.splitlines() if line.startswith('.L_'))
-    assert 'unsupported nonzero source vstart' in output
+    assert 'ebreak' not in output
+    assert 'CSR.vstart = 0' in output
 
 
 

@@ -5,9 +5,8 @@ import subprocess
 
 import pytest
 
-from test_review_arithmetic_execution import _translated
+from test_review_arithmetic_execution import _compare, _translated
 from test_scalar_q3_gemm import _START, _LINK
-from test_vstart_contract import _reject
 from test_rvv256_vstart import riscv_tools
 
 
@@ -16,8 +15,9 @@ from test_rvv256_vstart import riscv_tools
     "vmacc.vx v8,a0,v16", "vwmacc.vv v8,v16,v24",
 ])
 @pytest.mark.parametrize("vl", [0, 8])
-def test_optimized_arithmetic_rejects_nonzero_vstart_before_writes(tmp_path, riscv_tools, command, vl):
-    _reject(tmp_path, riscv_tools, "scalar", command, 1, vl)
+def test_optimized_arithmetic_resumes_at_nonzero_vstart(tmp_path, riscv_tools, command, vl):
+    _compare(tmp_path, riscv_tools, f"csrwi vstart,1\n{command}", backend="scalar",
+             lmul=4, setup="li a0,5", lengths=[vl])
 
 
 def test_guest_store_to_state_still_clears_vstart(tmp_path, riscv_tools):

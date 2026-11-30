@@ -130,7 +130,7 @@ def _cases():
     ("vwmacc.vv v8, v8, v16", "sew=16,lmul=1"),
     ("vfwcvt.f.f.v v8, v8", "sew=16,lmul=1"),
     ("vfwcvt.f.f.v v8, v16", "sew=64,lmul=1"),
-    ("vfcvt.f.x.v v8, v16", "sew=16,lmul=1"),
+    ("vfcvt.f.x.v v8, v16", "sew=8,lmul=1"),
     ("vor.vv v9, v16, v24", "sew=16,lmul=2"),
     ("vmseq.vi v17, v16, 0", "sew=16,lmul=2"),
     ("vmseq.vi v0, v0, 0, v0.t", "sew=8,lmul=1"),

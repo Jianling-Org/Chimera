@@ -28,104 +28,104 @@ python3 tools/generate_support_docs.py --check
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
-| `vaaddu.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
-| `vadd.vi` | `vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
-| `vadd.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
-| `vadd.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
-| `vand.vi` | `vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vand.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vand.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vaaddu.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
+| `vadd.vi` | `vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
+| `vadd.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
+| `vadd.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
+| `vand.vi` | `vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vand.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vand.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
 | `vcompress.vm` | `vd, vs2, vs1(mask)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vfabs.v` | `vd, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
-| `vfadd.vf` | `vd, vs2, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfadd.vv` | `vd, vs2, vs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfcvt.f.x.v` | `vd, signed vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-integer-to-floating-point` | `architectural-frm` |
-| `vfcvt.x.f.v` | `vd, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfdiv.vv` | `vd, vs2, vs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfmacc.vf` | `vd, rs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfmacc.vv` | `vd, vs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfmadd.vf` | `vd, fp-rs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfmadd.vv` | `vd, vs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfmax.vv` | `vd, vs2, vs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
-| `vfmin.vv` | `vd, vs2, vs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
-| `vfmsac.vf` | `vd, rs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfmsac.vv` | `vd, vs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfmul.vf` | `vd, vs2, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfmul.vv` | `vd, vs2, vs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfmv.f.s` | `fp-rd, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
-| `vfmv.s.f` | `vd, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
-| `vfmv.v.f` | `vd, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
-| `vfncvt.f.f.w` | `narrow-vd, wide-vs2` | e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfncvt.f.xu.w` | `narrow vd, wide unsigned vs2` | e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `unsigned-integer-to-floating-point` | `architectural-frm` |
-| `vfneg.v` | `vd, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `sign-injection` | `not-applicable` |
-| `vfnmsac.vf` | `vd, rs1, vs2` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfredmax.vs` | `vd-m1, vs2-lmul, vs1-m1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
-| `vfredmin.vs` | `vd-m1, vs2-lmul, vs1-m1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
-| `vfredosum.vs` | `vd(m1), vs2(LMUL), vs1(m1)` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfredusum.vs` | `vd(m1), vs2(LMUL), vs1(m1)` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfsub.vf` | `vd, vs2, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfsub.vv` | `vd, vs2, vs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfwadd.wv` | `wide-vd, wide-vs2, narrow-vs1` | e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfwcvt.f.f.v` | `wide vd, narrow vs2` | e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfwmacc.vv` | `wide vd, narrow vs1, narrow vs2` | e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfwredosum.vs` | `vd-m1, vs2-lmul, vs1-m1` | e32 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vfwredusum.vs` | `vd-m1, vs2-lmul, vs1-m1` | e32 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
-| `vid.v` | `vd` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `unsigned-index` | `exact-integer` |
-| `vmacc.vv` | `vd, vs1, vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
-| `vmacc.vx` | `vd, rs1, vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
-| `vmax.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vmax.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vmin.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vmseq.vi` | `mask vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `equality-compare` | `exact-integer` |
-| `vmul.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vmul.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vmv.s.x` | `vd, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vmv.v.i` | `vd, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vmv.v.v` | `vd, vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmv.v.x` | `vd, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vmv.x.s` | `rd, vs2-m1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmv1r.v` | `raw vd, raw vs2` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmv2r.v` | `raw vd, raw vs2` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmv4r.v` | `raw vd, raw vs2` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vnclip.wi` | `narrow-vd, wide-vs2, uimm5` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
-| `vnclipu.wi` | `narrow-vd, wide-vs2, uimm5` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
-| `vnclipu.wx` | `narrow-vd, wide-vs2, rs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
-| `vneg.v` | `vd, vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vnsra.wi` | `narrow-vd, wide-vs2, uimm5` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vnsrl.wi` | `narrow-vd, wide-vs2, uimm5` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vor.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vfabs.v` | `vd, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
+| `vfadd.vf` | `vd, vs2, fp-rs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfadd.vv` | `vd, vs2, vs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfcvt.f.x.v` | `vd, signed vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-integer-to-floating-point` | `architectural-frm` |
+| `vfcvt.x.f.v` | `vd, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfdiv.vv` | `vd, vs2, vs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmacc.vf` | `vd, rs1, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmacc.vv` | `vd, vs1, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmadd.vf` | `vd, fp-rs1, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmadd.vv` | `vd, vs1, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmax.vv` | `vd, vs2, vs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
+| `vfmin.vv` | `vd, vs2, vs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
+| `vfmsac.vf` | `vd, rs1, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmsac.vv` | `vd, vs1, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmul.vf` | `vd, vs2, fp-rs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmul.vv` | `vd, vs2, vs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfmv.f.s` | `fp-rd, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
+| `vfmv.s.f` | `vd, fp-rs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
+| `vfmv.v.f` | `vd, fp-rs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
+| `vfncvt.f.f.w` | `narrow-vd, wide-vs2` | e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfncvt.f.xu.w` | `narrow vd, wide unsigned vs2` | e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `unsigned-integer-to-floating-point` | `architectural-frm` |
+| `vfneg.v` | `vd, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `sign-injection` | `not-applicable` |
+| `vfnmsac.vf` | `vd, rs1, vs2` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfredmax.vs` | `vd-m1, vs2-lmul, vs1-m1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
+| `vfredmin.vs` | `vd-m1, vs2-lmul, vs1-m1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `not-applicable` |
+| `vfredosum.vs` | `vd(m1), vs2(LMUL), vs1(m1)` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfredusum.vs` | `vd(m1), vs2(LMUL), vs1(m1)` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfsub.vf` | `vd, vs2, fp-rs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfsub.vv` | `vd, vs2, vs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfwadd.wv` | `wide-vd, wide-vs2, narrow-vs1` | e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfwcvt.f.f.v` | `wide vd, narrow vs2` | e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfwmacc.vv` | `wide vd, narrow vs1, narrow vs2` | e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfwredosum.vs` | `vd-m1, vs2-lmul, vs1-m1` | e16/e32 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vfwredusum.vs` | `vd-m1, vs2-lmul, vs1-m1` | e16/e32 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `floating-point` | `architectural-frm` |
+| `vid.v` | `vd` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `unsigned-index` | `exact-integer` |
+| `vmacc.vv` | `vd, vs1, vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
+| `vmacc.vx` | `vd, rs1, vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
+| `vmax.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vmax.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vmin.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vmseq.vi` | `mask vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `equality-compare` | `exact-integer` |
+| `vmul.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vmul.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vmv.s.x` | `vd, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vmv.v.i` | `vd, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vmv.v.v` | `vd, vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmv.v.x` | `vd, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vmv.x.s` | `rd, vs2-m1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmv1r.v` | `raw vd, raw vs2` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmv2r.v` | `raw vd, raw vs2` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmv4r.v` | `raw vd, raw vs2` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vnclip.wi` | `narrow-vd, wide-vs2, uimm5` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
+| `vnclipu.wi` | `narrow-vd, wide-vs2, uimm5` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
+| `vnclipu.wx` | `narrow-vd, wide-vs2, rs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
+| `vneg.v` | `vd, vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vnsra.wi` | `narrow-vd, wide-vs2, uimm5` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vnsrl.wi` | `narrow-vd, wide-vs2, uimm5` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vor.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
 | `vredsum.vs` | `vd-m1, vs2-lmul, vs1-m1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vrem.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vsaddu.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vslide1down.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vslide1up.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vslidedown.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vslideup.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vsll.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `logical-shift` | `exact-integer` |
-| `vsra.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vsrl.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `logical-shift` | `exact-integer` |
-| `vsrl.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `logical-shift` | `exact-integer` |
-| `vssra.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
-| `vssubu.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vsub.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vsub.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
-| `vwadd.vv` | `wide-vd, narrow-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwadd.wv` | `wide-vd, wide-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwaddu.vv` | `wide-vd, narrow-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwaddu.wv` | `wide-vd, wide-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwcvtu.x.x.v` | `wide-vd, narrow-vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwmacc.vv` | `wide vd, narrow vs1, narrow vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-widen-multiply` | `exact-integer` |
-| `vwmacc.vx` | `wide-vd, rs1, narrow-vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwmaccsu.vx` | `wide-vd, rs1, narrow-vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwmaccu.vx` | `wide-vd, rs1, narrow-vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwmul.vv` | `wide-vd, narrow-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwmul.vx` | `wide-vd, narrow-vs2, rs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwmulu.vx` | `wide-vd, narrow-vs2, rs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vrem.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vsaddu.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vslide1down.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vslide1up.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vslidedown.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vslideup.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vsll.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `logical-shift` | `exact-integer` |
+| `vsra.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vsrl.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `logical-shift` | `exact-integer` |
+| `vsrl.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `logical-shift` | `exact-integer` |
+| `vssra.vi` | `vd, vs2, uimm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `architectural-vxrm` |
+| `vssubu.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vsub.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vsub.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
+| `vwadd.vv` | `wide-vd, narrow-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwadd.wv` | `wide-vd, wide-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwaddu.vv` | `wide-vd, narrow-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwaddu.wv` | `wide-vd, wide-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwcvtu.x.x.v` | `wide-vd, narrow-vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwmacc.vv` | `wide vd, narrow vs1, narrow vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-widen-multiply` | `exact-integer` |
+| `vwmacc.vx` | `wide-vd, rs1, narrow-vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwmaccsu.vx` | `wide-vd, rs1, narrow-vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwmaccu.vx` | `wide-vd, rs1, narrow-vs2` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwmul.vv` | `wide-vd, narrow-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwmul.vx` | `wide-vd, narrow-vs2, rs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwmulu.vx` | `wide-vd, narrow-vs2, rs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
 | `vwredsum.vs` | `vd-m1, vs2-lmul, vs1-m1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwsub.wv` | `wide-vd, wide-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vwsubu.vv` | `wide-vd, narrow-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
-| `vzext.vf2` | `vd, half-width vs2` | e16/e32/e64 | mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `zero-extension` | `exact-integer` |
-| `vzext.vf4` | `vd, narrow-vs2` | e32/e64 | mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwsub.wv` | `wide-vd, wide-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vwsubu.vv` | `wide-vd, narrow-vs2, narrow-vs1` | e8/e16/e32 | mf8/mf4/mf2/m1/m2/m4 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vzext.vf2` | `vd, half-width vs2` | e16/e32/e64 | mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `zero-extension` | `exact-integer` |
+| `vzext.vf4` | `vd, narrow-vs2` | e32/e64 | mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
 
 ### `config`（3）
 
@@ -157,28 +157,28 @@ python3 tools/generate_support_docs.py --check
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
-| `vmfgt.vf` | `mask-vd, vs2, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmfle.vf` | `mask-vd, vs2, fp-rs1` | e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmsgt.vi` | `mask-vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmsgtu.vv` | `mask-vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmslt.vx` | `mask-vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmsltu.vv` | `mask-vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmsne.vi` | `mask-vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmfgt.vf` | `mask-vd, vs2, fp-rs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmfle.vf` | `mask-vd, vs2, fp-rs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmsgt.vi` | `mask-vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmsgtu.vv` | `mask-vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmslt.vx` | `mask-vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmsltu.vv` | `mask-vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmsne.vi` | `mask-vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 
 ### `mask-logic`（3）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
-| `vmand.mm` | `mask-vd, mask-vs2, mask-vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
-| `vmandn.mm` | `mask-vd, mask-vs2, mask-vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
-| `vmmv.m` | `mask-vd, mask-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
+| `vmand.mm` | `mask-vd, mask-vs2, mask-vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
+| `vmandn.mm` | `mask-vd, mask-vs2, mask-vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
+| `vmmv.m` | `mask-vd, mask-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
 
 ### `mask-merge`（2）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
-| `vmerge.vvm` | `vd, vs2, vs1, v0-mask` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vmerge.vxm` | `vd, vs2, rs1, v0-mask` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmerge.vvm` | `vd, vs2, vs1, v0-mask` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmerge.vxm` | `vd, vs2, rs1, v0-mask` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 
 ### `mask-scan`（1）
 
@@ -190,62 +190,62 @@ python3 tools/generate_support_docs.py --check
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
-| `vl1re16.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vl1re32.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vl1re64.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vl8re32.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vle16.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vle32.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vle64.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vle8.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vlm.v` | `vd-mask, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `require-zero` | 否 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
-| `vloxseg3ei16.v` | `tuple-vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vlse16.v` | `vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vlse32.v` | `vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
-| `vlse64.v` | `vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
-| `vlse8.v` | `vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vlseg2e32.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vlseg2e64.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vlseg3e8.v` | `tuple-vd, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vlseg4e16.v` | `tuple-vd, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vlseg4e32.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vlseg4e64.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vlseg4e8.v` | `tuple-vd, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vlseg8e16.v` | `tuple-vd, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vlseg8e32.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vlseg8e64.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vlsseg2e32.v` | `tuple vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
-| `vlsseg2e64.v` | `tuple vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
-| `vlsseg4e8.v` | `tuple-vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vlsseg6e8.v` | `tuple-vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vlsseg8e8.v` | `tuple-vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vluxei16.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vluxei32.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vluxei64.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vluxei8.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vl1re16.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vl1re32.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vl1re64.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vl8re32.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vle16.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vle32.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vle64.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vle8.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vlm.v` | `vd-mask, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
+| `vloxseg3ei16.v` | `tuple-vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vlse16.v` | `vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vlse32.v` | `vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
+| `vlse64.v` | `vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
+| `vlse8.v` | `vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vlseg2e32.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vlseg2e64.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vlseg3e8.v` | `tuple-vd, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vlseg4e16.v` | `tuple-vd, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vlseg4e32.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vlseg4e64.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vlseg4e8.v` | `tuple-vd, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vlseg8e16.v` | `tuple-vd, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vlseg8e32.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vlseg8e64.v` | `tuple vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vlsseg2e32.v` | `tuple vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
+| `vlsseg2e64.v` | `tuple vd, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
+| `vlsseg4e8.v` | `tuple-vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vlsseg6e8.v` | `tuple-vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vlsseg8e8.v` | `tuple-vd, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vluxei16.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vluxei32.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vluxei64.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vluxei8.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 
 ### `memory-store`（18）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
-| `vs1r.v` | `vs3, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `not-applicable` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vs8r.v` | `vs3, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `not-applicable` | `require-zero` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vse16.v` | `vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vse32.v` | `vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vse64.v` | `vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vse8.v` | `vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vsse32.v` | `vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
-| `vsse64.v` | `vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
-| `vsseg2e32.v` | `tuple vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vsseg2e64.v` | `tuple vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
-| `vsseg3e8.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vsseg4e32.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vsseg4e64.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vssseg2e32.v` | `tuple vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
-| `vssseg2e64.v` | `tuple vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
-| `vssseg2e8.v` | `tuple-vs3, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vssseg4e8.v` | `tuple-vs3, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
-| `vssseg6e8.v` | `tuple-vs3, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vs1r.v` | `vs3, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `not-applicable` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vs8r.v` | `vs3, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `not-applicable` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vse16.v` | `vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vse32.v` | `vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vse64.v` | `vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vse8.v` | `vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vsse32.v` | `vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
+| `vsse64.v` | `vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
+| `vsseg2e32.v` | `tuple vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vsseg2e64.v` | `tuple vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
+| `vsseg3e8.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vsseg4e32.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vsseg4e64.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vssseg2e32.v` | `tuple vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
+| `vssseg2e64.v` | `tuple vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
+| `vssseg2e8.v` | `tuple-vs3, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vssseg4e8.v` | `tuple-vs3, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vssseg6e8.v` | `tuple-vs3, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 
 ## RVV256 后端
 

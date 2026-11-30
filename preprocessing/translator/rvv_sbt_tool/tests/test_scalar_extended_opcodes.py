@@ -16,7 +16,6 @@ from test_memory_review_regressions import _execute, _native, _translate, memory
 
 @pytest.mark.parametrize("source,sew,lmul", [
     ("vfmsac.vf v8, a0, v16", 32, 1),
-    ("vfmsac.vf v8, ft0, v16", 16, 1),
     ("vfmsac.vf v0, ft0, v16, v0.t", 32, 1),
     ("vfredosum.vs v8, v9, v16", 32, 2),
     ("vcompress.vm v8, v8, v0", 8, 4),
@@ -34,7 +33,6 @@ from test_memory_review_regressions import _execute, _native, _translate, memory
     ("vfmul.vv v8, v16, v25", 32, 2),
     ("vfadd.vv v0, v16, v24, v0.t", 64, 1),
     ("vfmadd.vv v8, ft0, v16", 32, 1),
-    ("vfneg.v v8, v16", 16, 1),
     ("vslideup.vi v8, v8, 0", 32, 1),
     ("vslideup.vi v8, v16, -1", 8, 1),
     ("vslideup.vi v8, v16, 32", 32, 1),
@@ -136,6 +134,7 @@ def _input_state(insn, sew, vl, vlmax, vtype, mask):
     operands = insn.operands
     if insn.opcode in {"vfmsac.vf", "vfredosum.vs"}:
         one, large, infinity = {
+            16: (0x3C00, 0x6800, 0x7C00),
             32: (0x3F800000, 0x4B800000, 0x7F800000),
             64: (0x3FF0000000000000, 0x4340000000000000, 0x7FF0000000000000),
         }[sew]

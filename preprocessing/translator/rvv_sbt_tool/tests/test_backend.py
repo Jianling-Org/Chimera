@@ -414,7 +414,7 @@ def test_dispatch_vfmacc_vf():
 
     # 验证循环结构
     assert '.L_vfmacc_loop_' in output
-    assert 'beqz' in output
+    assert 'bleu' in output
     assert 'fmadd.d' in output
 
     # 零开销: 不需要 prologue/epilogue (t 寄存器是 caller-saved)
@@ -500,12 +500,12 @@ def test_dispatch_vfwmacc_vv_unsupported_width():
     state = StateTracker(vlenb=128)
     allocator = SimulatedStateLayout(vlenb=128)
 
-    # 这里故意构造一个当前未实现的 widening 形式：e16 -> e32。
+    # e64 widening would require FP128.
     config_insn = RVInstruction(
         address=0x28,
         opcode='vsetvli',
-        op_str='a5, a0, e16, m4, ta, ma',
-        operands=['a5', 'a0', 'e16', 'm4', 'ta', 'ma']
+        op_str='a5, a0, e64, m4, ta, ma',
+        operands=['a5', 'a0', 'e64', 'm4', 'ta', 'ma']
     )
     state.update(config_insn)
 
@@ -522,7 +522,7 @@ def test_dispatch_vfwmacc_vv_unsupported_width():
     except UnsupportedInstructionError as exc:
         message = str(exc)
         assert 'vfwmacc.vv' in message
-        assert 'SEW=32' in message or 'SEW=16' in message
+        assert 'SEW=64' in message
 
 
 
@@ -749,7 +749,7 @@ def test_dispatch_vmv_v_i():
 
     assert 't6' in output
     assert '.L_vmv_v_i_loop_' in output
-    assert 'li      t4, 0' in output
+    assert re.search(r'li\s+t[0-5],\s+0\b', output)
     assert 'sw' in output
 
 
@@ -783,9 +783,8 @@ def test_dispatch_vfmv_f_s():
     assert 'v1[0]' in output
     assert 'fld' in output
     assert 'fa0' in output
-    assert all(line.startswith('.L_vstart_zero_loop_')
-               for line in output.splitlines() if line.startswith('.L_'))
-    assert 'unsupported nonzero source vstart' in output
+    assert 'ebreak' not in output
+    assert 'CSR.vstart = 0' in output
     assert '0x1020' not in output, "vfmv.f.s 不应该依赖 vl"
 
 
@@ -808,10 +807,8 @@ def test_dispatch_vmv4r_v():
     output = '\n'.join(result.assembly_lines)
 
     assert '.L_vmv4r_v_loop_' in output
-    assert 'whole-register move' in output
-    assert 'li      t0, 512' in output
-    assert 'ld      t2, 0(t1)' in output
-    assert 'sd      t2, 0(t3)' in output
+    assert re.search(r'li\s+t[0-5],\s+64\b', output)
+    assert re.search(r'ld\s+(t[0-5]),\s+0\(t[0-5]\).*?\bsd\s+\1,\s+0\(t[0-5]\)', output, re.S)
 
 
 
@@ -928,8 +925,7 @@ def test_dispatch_vlseg2e32_vsseg2e32():
     )
     assert '.L_vsseg2e32_v_loop_' in vsseg_output
     assert 'segmented store' in vsseg_output
-    assert re.search(r"sw\s+t[0-5],\s+0\(t3\)", vsseg_output), "segment 0 应写回 tuple 的第 0 个槽位"
-    assert re.search(r"sw\s+t[0-5],\s+4\(t3\)", vsseg_output), "segment 1 应写回 tuple 的第 1 个槽位"
+    assert re.search(r"sw\s+t[0-5],\s+0\((t[0-5])\).*?\bsw\s+t[0-5],\s+4\(\1\)", vsseg_output, re.S)
 
 
 
@@ -973,8 +969,7 @@ def test_dispatch_vlsseg2e64_vssseg2e64():
     )
     assert '.L_vssseg2e64_v_loop_' in vssseg_output
     assert 'i * a4' in vssseg_output
-    assert re.search(r"sd\s+t[0-5],\s+0\(t3\)", vssseg_output), "segment 0 应写回 tuple 的第 0 个槽位"
-    assert re.search(r"sd\s+t[0-5],\s+8\(t3\)", vssseg_output), "segment 1 应写回 tuple 的第 1 个槽位"
+    assert re.search(r"sd\s+t[0-5],\s+0\((t[0-5])\).*?\bsd\s+t[0-5],\s+8\(\1\)", vssseg_output, re.S)
 
 
 
@@ -1004,8 +999,7 @@ def test_element_size_handling():
     result_32 = _lower(dispatcher, insn, state_32, allocator)
     output_32 = '\n'.join(result_32.assembly_lines)
 
-    # 32-bit 元素: slli t2, t2, 2
-    assert 'slli    t2, t2, 2' in output_32
+    assert re.search(r'slli\s+(t[0-5]),\s+\1,\s+2\b', output_32)
     # 32-bit 浮点指令
     assert 'flw' in output_32
     assert 'fsw' in output_32
@@ -1024,8 +1018,7 @@ def test_element_size_handling():
     result_64 = _lower(dispatcher, insn, state_64, allocator)
     output_64 = '\n'.join(result_64.assembly_lines)
 
-    # 64-bit 元素: slli t2, t2, 3
-    assert 'slli    t2, t2, 3' in output_64
+    assert re.search(r'slli\s+(t[0-5]),\s+\1,\s+3\b', output_64)
     # 64-bit 浮点指令
     assert 'fld' in output_64
     assert 'fsd' in output_64

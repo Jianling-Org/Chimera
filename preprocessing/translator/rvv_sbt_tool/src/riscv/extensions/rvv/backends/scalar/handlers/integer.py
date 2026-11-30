@@ -54,7 +54,7 @@ def _build_elementwise_lines(context) -> list[str]:
 
     return [
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup, *scalar_setup,
-        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=lhs), f"{done}:",
+        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=lhs, resume_to=done), f"{done}:",
     ]
 
 
@@ -118,7 +118,7 @@ def _build_wide_lines(context) -> list[str]:
 
     return [
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup, *scalar_setup,
-        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=lhs), f"{done}:",
+        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=lhs, resume_to=done), f"{done}:",
     ]
 
 
@@ -277,7 +277,7 @@ def _build_fixed_point_lines(context) -> list[str]:
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup, *prelude,
         *_emit_forward_loop(context, remaining, active, steps,
                             mask_offset=context.layout.get_offset("v0") if masked else None,
-                            scratch=value),
+                            scratch=value, resume_to=done),
     ]
     if saturated_operation:
         lines.extend([

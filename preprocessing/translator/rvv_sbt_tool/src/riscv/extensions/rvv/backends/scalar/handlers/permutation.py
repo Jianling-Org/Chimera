@@ -36,7 +36,7 @@ def _build_move_lines(context) -> list[str]:
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}",
         *_address(src, context.layout.get_offset(vs2)),
         *_address(dst, context.layout.get_offset(vd)),
-        *_emit_copy_loop(context, remaining, src, dst, value, size, pack_words=size < 8),
+        *_emit_copy_loop(context, remaining, src, dst, value, size, pack_words=size < 8, resume_to=done),
         f"{done}:",
     ]
 
@@ -54,10 +54,12 @@ def _build_slide_one_lines(context) -> list[str]:
     temps = context.temp_register_allocator
     remaining, src, dst, value = (temps.alloc_gpr() for _ in range(4))
     done = context.new_label("slide_one_done")
+    resume = f"{done}_resume"
     insert = f"    {_STORE[size]:<7} {scalar}, 0({dst})"
     lines = [
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}",
         *_address(dst, context.layout.get_offset(vd)),
+        *_load_state(value, "vstart"), f"    bnez    {value}, {resume}",
         f"    addi    {remaining}, {remaining}, -1",
     ]
     if up:
@@ -89,6 +91,19 @@ def _build_slide_one_lines(context) -> list[str]:
         if masked:
             emit_mask_skip_guard(lines, last, value, src, done)
         lines.append(insert)
+    lines.extend([f"    j       {done}", f"{resume}:",
+                  *_address(src, context.layout.get_offset(vs2) + (-size if up else size))])
+    active = [f"    {_LOAD[size]:<7} {value}, 0({src})", f"    {_STORE[size]:<7} {value}, 0({dst})"]
+    if not up:
+        limit = temps.alloc_gpr()
+        last = f"{resume}_last"
+        copied = f"{resume}_copied"
+        lines.extend([f"    addi    {limit}, {remaining}, -1", f"    slli    {limit}, {limit}, {size.bit_length() - 1}",
+                      f"    add     {limit}, {dst}, {limit}"])
+        active = [f"    beq     {dst}, {limit}, {last}", *active,
+                  f"    j       {copied}", f"{last}:", insert, f"{copied}:"]
+    lines.extend(_emit_forward_loop(context, remaining, active, ((src, size), (dst, size)),
+                                    mask_offset=mask_offset, scratch=value, resume_to=done))
     lines.append(f"{done}:")
     return lines
 
@@ -112,7 +127,7 @@ def _build_slide_down_lines(context) -> list[str]:
     if not offset:
         lines.extend(_emit_copy_loop(
             context, remaining, src, dst, value, size, mask_offset=mask_offset,
-            pack_words=not masked and size < 8,
+            pack_words=not masked and size < 8, resume_to=done,
         ))
     else:
         limit = temps.alloc_gpr()
@@ -124,7 +139,7 @@ def _build_slide_down_lines(context) -> list[str]:
             f"    {_STORE[size]:<7} {value}, 0({dst})",
         ]
         lines.extend(_emit_forward_loop(
-            context, remaining, active, ((src, size), (dst, size)), mask_offset=mask_offset, scratch=value,
+            context, remaining, active, ((src, size), (dst, size)), mask_offset=mask_offset, scratch=value, resume_to=done,
         ))
     lines.append(f"{done}:")
     return lines

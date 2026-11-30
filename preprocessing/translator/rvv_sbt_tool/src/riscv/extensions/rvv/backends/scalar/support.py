@@ -105,6 +105,43 @@ def _validate_vector_groups(context, destination_eew: int, sources) -> None:
         raise ValueError(f"Illegal overlapping vector groups: {destination}, {register}")
 
 
+def _advance_pointers(steps: tuple[tuple[str, int | str], ...], count: str, scratch: str) -> list[str]:
+    lines = []
+    for reg, step in steps:
+        distance = count
+        if step != 1:
+            distance = scratch
+            if isinstance(step, str):
+                lines.append(f"    mul     {distance}, {count}, {step}")
+            elif step & (step - 1):
+                lines.extend([f"    li      {distance}, {step}", f"    mul     {distance}, {count}, {distance}"])
+            else:
+                lines.append(f"    slli    {distance}, {count}, {step.bit_length() - 1}")
+        lines.append(f"    add     {reg}, {reg}, {distance}")
+    return lines
+
+
+def _resume_unmasked(context, remaining: str, steps, scratch: str | None, done: str,
+                     *, first: int = 0, resume_at: str | None = None) -> list[str]:
+    start = scratch or context.temp_register_allocator.alloc_gpr()
+    loop = context.new_label("resume_lanes")
+    lines = [*_load_state(start, "vstart"), f"    beqz    {start}, {loop}"]
+    if first:
+        lines.append(f"    addi    {remaining}, {remaining}, {first}")
+    lines.append(f"    bgeu    {start}, {remaining}, {done}")
+    if first:
+        lines.extend([f"    addi    {remaining}, {remaining}, {-first}",
+                      f"    addi    {start}, {start}, {-first}", f"    blez    {start}, {loop}"])
+    lines.extend([*_advance_pointers(steps, start, remaining), *_load_state(remaining, "vl")])
+    if first:
+        lines.append(f"    addi    {remaining}, {remaining}, {-first}")
+    lines.append(f"    sub     {remaining}, {remaining}, {start}")
+    if resume_at:
+        lines.append(f"    j       {resume_at}")
+    lines.append(f"{loop}:")
+    return lines
+
+
 def _emit_forward_loop(
     context,
     remaining: str,
@@ -115,6 +152,7 @@ def _emit_forward_loop(
     mask_start: int = 0,
     scratch: str | None = None,
     inactive: list[str] | None = None,
+    resume_to: str | None = None,
 ) -> list[str]:
     """Emit a forward loop entered with nonzero VL and initialized pointers.
 
@@ -130,6 +168,7 @@ def _emit_forward_loop(
     ]
     if mask_offset is None:
         return [
+            *(_resume_unmasked(context, remaining, steps, scratch, resume_to, first=mask_start) if resume_to else ()),
             f"{loop}:", *active, *advance,
             f"    addi    {remaining}, {remaining}, -1",
             f"    bnez    {remaining}, {loop}",
@@ -144,6 +183,27 @@ def _emit_forward_loop(
     )
     skip = context.new_label(f"{prefix}_mask_skip")
     lines = StateAccessEmitter.emit_address(mask_address, "t6", mask_offset).splitlines()
+    if resume_to:
+        first = f"{loop}_first" if mask_start else chunk
+        lines.extend([*_load_state(lanes, "vstart"), f"    beqz    {lanes}, {first}"])
+        if mask_start:
+            lines.extend([f"    li      {scratch}, {mask_start}", f"    bleu    {lanes}, {scratch}, {first}",
+                          f"    addi    {lanes}, {lanes}, {-mask_start}"])
+        lines.extend([
+            f"    bgeu    {lanes}, {remaining}, {resume_to}", f"    sub     {remaining}, {remaining}, {lanes}",
+            *_advance_pointers(steps, lanes, scratch),
+        ])
+        if mask_start:
+            lines.append(f"    addi    {lanes}, {lanes}, {mask_start}")
+        lines.extend([
+            f"    srli    {scratch}, {lanes}, 6", f"    slli    {scratch}, {scratch}, 3",
+            f"    add     {mask_address}, {mask_address}, {scratch}",
+            f"    ld      {mask_bits}, 0({mask_address})", f"    andi    {lanes}, {lanes}, 63",
+            f"    srl     {mask_bits}, {mask_bits}, {lanes}", f"    li      {scratch}, 64",
+            f"    sub     {lanes}, {scratch}, {lanes}", f"    j       {limit}",
+        ])
+        if mask_start:
+            lines.append(f"{first}:")
     if mask_start:
         lines.extend([
             f"    ld      {mask_bits}, 0({mask_address})",
@@ -165,21 +225,7 @@ def _emit_forward_loop(
     if inactive is None:
         # An empty mask word advances the streams without doing any lane work.
         lines.append(f"    bnez    {mask_bits}, {loop}")
-        for reg, step in steps:
-            distance = lanes
-            if step != 1:
-                distance = scratch
-                if isinstance(step, int):
-                    if step & (step - 1):
-                        lines.extend([
-                            f"    li      {distance}, {step}",
-                            f"    mul     {distance}, {lanes}, {distance}",
-                        ])
-                    else:
-                        lines.append(f"    slli    {distance}, {lanes}, {step.bit_length() - 1}")
-                else:
-                    lines.append(f"    mul     {distance}, {lanes}, {step}")
-            lines.append(f"    add     {reg}, {reg}, {distance}")
+        lines.extend(_advance_pointers(steps, lanes, scratch))
         lines.append(f"    j       {next_chunk}")
     lines.extend([
         f"{loop}:",
@@ -214,14 +260,20 @@ def _emit_copy_loop(
     pack_words: bool = False,
     mask_offset: int | None = None,
     mask_start: int = 0,
+    resume_to: str | None = None,
 ) -> list[str]:
     """Copy nonzero element counts. Word packing requires aligned, unmasked streams."""
     load, store = _LOAD_UNSIGNED[size], _STORE[size]
+    steps = ((src, size), (dst, size))
+    active = [f"    {load:<7} {value}, 0({src})", f"    {store:<7} {value}, 0({dst})"]
     lines = []
     if pack_words:
         lanes = 8 // size
         loop = context.new_label("copy_word")
         tail, done = f"{loop}_tail", f"{loop}_done"
+        if resume_to:
+            restart = f"{loop}_resume"
+            lines.extend([*_load_state(value, "vstart"), f"    bnez    {value}, {restart}"])
         lines.extend([
             f"    addi    {remaining}, {remaining}, {-lanes}",
             f"    bltz    {remaining}, {tail}",
@@ -237,11 +289,13 @@ def _emit_copy_loop(
             f"    beqz    {remaining}, {done}",
         ])
     lines.extend(_emit_forward_loop(
-        context, remaining,
-        [f"    {load:<7} {value}, 0({src})", f"    {store:<7} {value}, 0({dst})"],
-        ((src, size), (dst, size)), mask_offset=mask_offset, mask_start=mask_start, scratch=value,
+        context, remaining, active, steps, mask_offset=mask_offset, mask_start=mask_start, scratch=value,
+        resume_to=resume_to if not pack_words else None,
     ))
     if pack_words:
+        if resume_to:
+            lines.extend([f"    j       {done}", f"{restart}:",
+                          *_emit_forward_loop(context, remaining, active, steps, scratch=value, resume_to=resume_to)])
         lines.append(f"{done}:")
     return lines
 
@@ -253,6 +307,7 @@ def _emit_lane_loop(
     emit_lane: Callable[[int], list[str]],
     *,
     scratch: str | None = None,
+    resume_to: str | None = None,
 ) -> list[str]:
     """Unroll the unmasked lanes and load each execution-mask word once."""
     unroll = 4
@@ -261,11 +316,13 @@ def _emit_lane_loop(
         return _emit_forward_loop(
             context, remaining, emit_lane(0), steps,
             mask_offset=context.layout.get_offset("v0") if masked else None, scratch=scratch,
+            resume_to=resume_to,
         )
 
     loop = context.new_label(context.instruction.opcode.replace(".", "_"))
     single, tail, tail_loop, end = (f"{loop}_{suffix}" for suffix in ("single", "tail", "tail_loop", "end"))
     lines = [
+        *(_resume_unmasked(context, remaining, steps, scratch, resume_to) if resume_to else ()),
         f"    addi    {remaining}, {remaining}, -1",
         f"    beqz    {remaining}, {single}",
         f"    addi    {remaining}, {remaining}, {1 - unroll}",
