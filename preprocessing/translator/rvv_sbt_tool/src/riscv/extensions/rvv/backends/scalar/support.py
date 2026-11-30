@@ -118,9 +118,9 @@ def _emit_forward_loop(
 ) -> list[str]:
     """Emit a forward loop entered with nonzero VL and initialized pointers.
 
-    Integer steps are power-of-two byte widths. A register step is a byte
-    stride. Pointers in steps advance even for inactive elements. The
-    initial mask bit can be within the first 64-bit word.
+    Steps are byte widths or byte strides. Pointers in steps advance even
+    for inactive elements. The initial mask bit can be within the first
+    64-bit word.
     """
     prefix = context.instruction.opcode.replace(".", "_")
     loop = context.new_label(prefix)
@@ -170,7 +170,13 @@ def _emit_forward_loop(
             if step != 1:
                 distance = scratch
                 if isinstance(step, int):
-                    lines.append(f"    slli    {distance}, {lanes}, {step.bit_length() - 1}")
+                    if step & (step - 1):
+                        lines.extend([
+                            f"    li      {distance}, {step}",
+                            f"    mul     {distance}, {lanes}, {distance}",
+                        ])
+                    else:
+                        lines.append(f"    slli    {distance}, {lanes}, {step.bit_length() - 1}")
                 else:
                     lines.append(f"    mul     {distance}, {lanes}, {step}")
             lines.append(f"    add     {reg}, {reg}, {distance}")

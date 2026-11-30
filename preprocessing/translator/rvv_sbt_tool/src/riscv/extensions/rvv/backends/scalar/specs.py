@@ -291,7 +291,7 @@ def build_scalar_registry() -> HandlerRegistry:
         ("vid.v", "vd", ("vd",), 1, arithmetic._build_vid_v_lines, _ALL_SEWS, False, False, MaskPolicy.FORBIDDEN, "unsigned-index", "exact-integer"),
         ("vfncvt.f.xu.w", "narrow vd, wide unsigned vs2", ("narrow-vd", "wide-unsigned-vs2"), 2, arithmetic._build_vfncvt_f_xu_w_lines, frozenset({32}), False, False, MaskPolicy.V0_ONLY, "unsigned-integer-to-floating-point", "architectural-frm"),
         ("vfmul.vf", "vd, vs2, fp-rs1", ("vd", "vs2", "fp-rs1"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
-        ("vfmul.vv", "vd, vs2, vs1", ("vd", "vs2", "vs1"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
+        ("vfmul.vv", "vd, vs2, vs1", ("vd", "vs2", "vs1"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS | {16}, False, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfadd.vv", "vd, vs2, vs1", ("vd", "vs2", "vs1"), 3, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vfneg.v", "vd, vs2", ("vd", "vs2"), 2, arithmetic._build_float_elementwise_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "sign-injection", "not-applicable"),
         ("vand.vi", "vd, vs2, simm5", ("vd", "vs2", "simm5"), 3, arithmetic._build_integer_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "bit-preserving", "exact-integer"),
@@ -486,7 +486,7 @@ def _register_extended_data_specs(registry: HandlerRegistry) -> None:
         add(opcode, reduction, arithmetic._build_vfredosum_vs_lines, sews=sews,
             reads_old_vd=True, signedness="floating-point", rounding=rounding)
     for opcode, order, builder, sews, lmuls in (
-        ("vfwadd.wv", ("wide-vd", "wide-vs2", "narrow-vs1"), arithmetic._build_vfwadd_wv_lines, e32, wide_lmuls),
+        ("vfwadd.wv", ("wide-vd", "wide-vs2", "narrow-vs1"), arithmetic._build_vfwadd_wv_lines, frozenset({16, 32}), wide_lmuls),
         ("vfncvt.f.f.w", ("narrow-vd", "wide-vs2"), arithmetic._build_fp_to_narrow_or_integer_lines, e32, wide_lmuls),
         ("vfcvt.x.f.v", unary, arithmetic._build_fp_to_narrow_or_integer_lines, _FLOAT_SEWS, _ALL_LMULS),
     ):
@@ -534,8 +534,10 @@ def _register_extended_data_specs(registry: HandlerRegistry) -> None:
     for index_eew in (8, 16, 32, 64):
         add(f"vluxei{index_eew}.v", ("vd", "base", "index-vs2"),
             partial(memory._build_indexed_load_lines, index_eew=index_eew), category="memory-load")
+    add("vloxseg3ei16.v", ("tuple-vd", "base", "index-vs2"),
+        partial(memory._build_indexed_load_lines, index_eew=16, fields=3), category="memory-load")
     for prefix, eew, fields in (
-        ("vsseg", 32, 4), ("vsseg", 64, 4), ("vlseg", 16, 4), ("vlseg", 16, 8),
+        ("vsseg", 32, 4), ("vsseg", 64, 4), ("vlseg", 8, 3), ("vlseg", 16, 4), ("vlseg", 16, 8),
         ("vlsseg", 8, 4), ("vlsseg", 8, 6), ("vlsseg", 8, 8),
         ("vssseg", 8, 2), ("vssseg", 8, 4), ("vssseg", 8, 6),
     ):

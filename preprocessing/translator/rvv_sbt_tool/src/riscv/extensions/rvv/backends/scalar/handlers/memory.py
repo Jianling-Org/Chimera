@@ -283,23 +283,39 @@ def _build_narrow_memory_lines(context, *, eew: int, is_store: bool, is_strided:
     return lines
 
 
-def _build_indexed_load_lines(context, *, index_eew: int) -> list[str]:
+def _build_indexed_load_lines(context, *, index_eew: int, fields: int = 1) -> list[str]:
     insn = context.instruction
     base, _ = _parse_memory_operands(insn, expect_stride=False)
     vd, _, indices = insn.operands[:3]
     index_size, size = index_eew // 8, context.state.sew // 8
     temps = context.temp_register_allocator
     remaining, value = temps.alloc_gpr(), temps.alloc_gpr()
-    setup, steps, address = _lane_addresses(context, ((vd, size), (indices, index_size)))
+    if fields == 1:
+        destinations = (vd,)
+        guest = value
+    else:
+        offsets = _get_segment_group_offsets(vd, context.state, context.layout, fields, size * 8)
+        destinations = tuple(f"v{offset // context.layout.vreg_size}" for offset in offsets)
+        guest = temps.alloc_gpr()
+    registers = tuple((reg, size) for reg in destinations) + ((indices, index_size),)
+    setup, steps, address = _lane_addresses(context, registers)
+    values = (value, *(temps.alloc_gpr() for _ in destinations[1:]))
     done = context.new_label("indexed_load_done")
 
     def emit_lane(lane: int) -> list[str]:
-        return [
+        lines = [
             f"    {_LOAD_UNSIGNED[index_size]:<7} {value}, {address(indices, index_size, lane)}",
-            f"    add     {value}, {value}, {base}",
-            f"    {_LOAD[size]:<7} {value}, 0({value})",
-            f"    {_STORE[size]:<7} {value}, {address(vd, size, lane)}",
+            f"    add     {guest}, {value}, {base}",
         ]
+        lines.extend(
+            f"    {_LOAD[size]:<7} {result}, {field * size}({guest})"
+            for field, result in enumerate(values)
+        )
+        lines.extend(
+            f"    {_STORE[size]:<7} {result}, {address(dest, size, lane)}"
+            for dest, result in zip(destinations, values)
+        )
+        return lines
 
     return [
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
@@ -866,19 +882,28 @@ def _build_segment_lines(context, *, eew: int, fields: int, is_strided: bool, is
     lines.append(f"    beqz    {remaining}, {done}")
     lines.append(f"    mv      {src}, {rs1}")
     lines.extend(StateAccessEmitter.emit_address(dst, "t6", offsets[0]).splitlines())
-    active = []
-    for field, offset in enumerate(offsets):
-        guest, vector = f"{field * size}({src})", f"{offset - offsets[0]}({dst})"
-        source, target = (vector, guest) if is_store else (guest, vector)
-        active.extend([
-            f"    {load:<7} {value}, {source}",
-            f"    {store:<7} {value}, {target}",
-        ])
-    src_step = rs2 if rs2 is not None else fields * size
-    lines.extend(_emit_forward_loop(
-        context, remaining, active, ((src, src_step), (dst, size)),
-        mask_offset=mask_offset, scratch=value,
-    ))
+    def emit_lane(lane: int) -> list[str]:
+        active = []
+        for field, offset in enumerate(offsets):
+            guest = f"{(lane * fields + field) * size}({src})"
+            vector = f"{offset - offsets[0] + lane * size}({dst})"
+            source, target = (vector, guest) if is_store else (guest, vector)
+            active.extend([
+                f"    {load:<7} {value}, {source}",
+                f"    {store:<7} {value}, {target}",
+            ])
+        return active
+
+    if fields == 3 and rs2 is None:
+        lines.extend(_emit_lane_loop(
+            context, remaining, ((src, fields * size), (dst, size)), emit_lane, scratch=value,
+        ))
+    else:
+        src_step = rs2 if rs2 is not None else fields * size
+        lines.extend(_emit_forward_loop(
+            context, remaining, emit_lane(0), ((src, src_step), (dst, size)),
+            mask_offset=mask_offset, scratch=value,
+        ))
     lines.append(f"{done}:")
     return lines
 

@@ -154,7 +154,7 @@ def _native(command, symbol, sew, lmul, setup):
 """
 
 
-def _execute(path: Path, tools, body, main, vlen, start=_START):
+def _execute(path: Path, tools, body, main, vlen, start=_START, *, march="rv64gcv", cpu_extensions=""):
     compiler, qemu = tools
     path.mkdir()
     (path / "start.S").write_text(start)
@@ -162,14 +162,14 @@ def _execute(path: Path, tools, body, main, vlen, start=_START):
     (path / "main.c").write_text(main)
     (path / "probe.S").write_text(".text\n.globl probe\nprobe:\n" + body + "\n    ret\n")
     build = subprocess.run([
-        compiler, "-march=rv64gcv", "-mabi=lp64d", "-mcmodel=medany",
+        compiler, f"-march={march}", "-mabi=lp64d", "-mcmodel=medany",
         "-msmall-data-limit=0", "-fno-tree-vectorize", "-fno-builtin", "-ffreestanding",
         "-nostdlib", "-O2", "-T", "link.ld", "start.S", "main.c", "probe.S", "-o", "case.elf",
     ], cwd=path, capture_output=True, text=True, timeout=30)
     (path / "build.log").write_text(build.stdout + build.stderr)
     assert build.returncode == 0, build.stderr
     result = subprocess.run([
-        qemu, "-M", "virt", "-cpu", f"rv64,v=true,vlen={vlen},elen=64", "-m", "128M",
+        qemu, "-M", "virt", "-cpu", f"rv64,v=true,vlen={vlen},elen=64{cpu_extensions}", "-m", "128M",
         "-nographic", "-bios", "none", "-kernel", str(path / "case.elf"),
     ], capture_output=True, text=True, timeout=20)
     (path / "stdout").write_text(result.stdout)

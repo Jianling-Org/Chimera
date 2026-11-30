@@ -158,7 +158,7 @@ def _input_state(insn, sew, vl, vlmax, vtype, mask):
                                  values[lane % len(values)])
             seed = (infinity | 1) if mask == _MASKS[0] else 0
             struct.pack_into(pack, state, _register_offset(vs1), seed)
-    elif insn.opcode in _FLOAT_ELEMENTWISE:
+    elif insn.opcode in _FLOAT_ELEMENTWISE and sew in (32, 64):
         size = sew // 8
         one, infinity = (
             (0x3F800000, 0x7F800000) if sew == 32 else (0x3FF0000000000000, 0x7FF0000000000000)

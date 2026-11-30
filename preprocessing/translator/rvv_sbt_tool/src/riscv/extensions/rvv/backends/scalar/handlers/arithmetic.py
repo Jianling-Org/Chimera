@@ -21,6 +21,9 @@ from riscv.extensions.rvv.translation.contracts import InstructionValidationErro
 from riscv.frontend.literals import parse_integer_literal
 from riscv.registers import normalize_fpr_name
 
+from riscv.extensions.rvv.backends.scalar.handlers import half
+from riscv.extensions.rvv.backends.scalar.handlers.half import _emit_fp16_to_fp32
+
 from riscv.extensions.rvv.backends.scalar.support import (
     _STORE,
     _emit_copy_loop,
@@ -590,6 +593,8 @@ _FLOAT_ELEMENTWISE = {
 def _build_float_elementwise_lines(context) -> list[str]:
     """Lower floating-point lanes through one advancing simulated-state pointer."""
     insn, state = context.instruction, context.state
+    if insn.opcode == "vfmul.vv" and state.sew == 16:
+        return half._build_vfmul_lines(context)
     vd = insn.operands[0]
     operation, indices = _FLOAT_ELEMENTWISE[insn.opcode]
     scalar_index = (
@@ -1372,24 +1377,34 @@ def _build_vfredosum_vs_lines(context) -> list[str]:
 
 def _build_vfwadd_wv_lines(context) -> list[str]:
     vd, vs2, vs1 = context.instruction.operands[:3]
+    sew = context.state.sew
+    size, wide = sew // 8, sew // 4
     temps = context.temp_register_allocator
     remaining = temps.alloc_gpr()
     lhs, rhs = temps.alloc_fpr(), temps.alloc_fpr()
-    setup, steps, address = _lane_addresses(context, ((vd, 8), (vs2, 8), (vs1, 4)))
+    setup, steps, address = _lane_addresses(context, ((vd, wide), (vs2, wide), (vs1, size)))
     done = context.new_label("vfwadd_done")
+    load = _get_float_instr("load", 2 * sew)
+    store = _get_float_instr("store", 2 * sew)
+    add = _get_float_instr("add", 2 * sew)
+    if sew == 16:
+        value, sign, exponent, fraction = (temps.alloc_gpr() for _ in range(4))
 
     def emit_lane(lane: int) -> list[str]:
-        return [
-            f"    fld     {lhs}, {address(vs2, 8, lane)}",
-            f"    flw     {rhs}, {address(vs1, 4, lane)}",
-            f"    fcvt.d.s {rhs}, {rhs}",
-            f"    fadd.d  {lhs}, {lhs}, {rhs}",
-            f"    fsd     {lhs}, {address(vd, 8, lane)}",
-        ]
+        active = [f"    {load:<7} {lhs}, {address(vs2, wide, lane)}"]
+        if sew == 16:
+            active.append(f"    lhu     {value}, {address(vs1, size, lane)}")
+            _emit_fp16_to_fp32(active, context.new_label, value, sign, exponent, fraction)
+            active.append(f"    fmv.w.x {rhs}, {value}")
+        else:
+            active.extend([f"    flw     {rhs}, {address(vs1, size, lane)}", f"    fcvt.d.s {rhs}, {rhs}"])
+        active.extend([f"    {add:<7} {lhs}, {lhs}, {rhs}", f"    {store:<7} {lhs}, {address(vd, wide, lane)}"])
+        return active
 
     return [
         *_load_state(remaining, "vl"), f"    beqz    {remaining}, {done}", *setup,
-        *_emit_lane_loop(context, remaining, steps, emit_lane), f"{done}:",
+        *_emit_lane_loop(context, remaining, steps, emit_lane, scratch=value if sew == 16 else None),
+        f"{done}:",
     ]
 
 
@@ -2000,55 +2015,6 @@ def _build_vmseq_vi_lines(context) -> list[str]:
                   f"    addi    {vl}, {vl}, -1", f"    bnez    {vl}, {loop}_bit",
                   f"    sb      {result}, 0({dst})", f"{loop}_end:"))
     return lines
-
-
-def _emit_fp16_to_fp32(
-    lines: List[str], new_label, value: str, sign: str, exponent: str, fraction: str
-) -> None:
-    """Exact binary16 widening using RV64GC, including canonical NaN and NV."""
-    label = new_label("fp16_widen")
-    lines.extend((
-        f"    srli    {sign}, {value}, 15",
-        f"    slli    {sign}, {sign}, 31",
-        f"    srli    {exponent}, {value}, 10",
-        f"    andi    {exponent}, {exponent}, 31",
-        f"    andi    {fraction}, {value}, 1023",
-        f"    beqz    {exponent}, {label}_subnormal",
-        f"    li      {value}, 31",
-        f"    beq     {exponent}, {value}, {label}_special",
-        f"    addi    {exponent}, {exponent}, 112",
-        f"    j       {label}_pack",
-        f"{label}_subnormal:",
-        f"    li      {value}, 0",
-        f"    beqz    {fraction}, {label}_signed",
-        f"    li      {exponent}, 113",
-        f"{label}_normalize:",
-        f"    andi    {value}, {fraction}, 1024",
-        f"    bnez    {value}, {label}_normalized",
-        f"    slli    {fraction}, {fraction}, 1",
-        f"    addi    {exponent}, {exponent}, -1",
-        f"    j       {label}_normalize",
-        f"{label}_normalized:",
-        f"    andi    {fraction}, {fraction}, 1023",
-        f"{label}_pack:",
-        f"    slli    {exponent}, {exponent}, 23",
-        f"    slli    {fraction}, {fraction}, 13",
-        f"    or      {value}, {sign}, {exponent}",
-        f"    or      {value}, {value}, {fraction}",
-        f"    j       {label}_end",
-        f"{label}_special:",
-        f"    li      {value}, 0x7f800000",
-        f"    beqz    {fraction}, {label}_signed",
-        f"    andi    {exponent}, {fraction}, 512",
-        f"    bnez    {exponent}, {label}_nan",
-        "    csrsi   fflags, 16",
-        f"{label}_nan:",
-        f"    li      {value}, 0x7fc00000",
-        f"    j       {label}_end",
-        f"{label}_signed:",
-        f"    or      {value}, {value}, {sign}",
-        f"{label}_end:",
-    ))
 
 
 def _build_float_conversion_lines(context) -> list[str]:

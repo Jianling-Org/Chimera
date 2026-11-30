@@ -2,6 +2,7 @@
 """Native RVV differential checks for the scalar corpus instruction forms."""
 
 from itertools import product
+from random import Random
 import re
 import struct
 
@@ -55,6 +56,8 @@ def _cases():
         operands = ", ".join(roles[role] for role in spec.operand_order)
         segment = re.search(r"seg([2-8])e(8|16|32|64)", opcode)
         for sew in sorted(spec.supported_sews or {32, 64}):
+            if opcode == "vfwadd.wv" and sew == 16:
+                continue  # The dedicated half-precision fixture enables Zvfh.
             if segment and int(segment[1]) * int(segment[2]) > 8 * sew:
                 continue
             yield f"{opcode} {operands}", sew, 1
@@ -80,6 +83,34 @@ def _cases():
     )
 
 
+_FP16_AND_SEGMENT_CASES = tuple(
+    (source + (", v0.t" if masked else ""), sew, lmul)
+    for source, sew, lmul in (
+        ("vfmul.vv v8, v16, v24", 16, 1),
+        ("vfmul.vv v8, v8, v16", 16, 8),
+        ("vfmul.vv v8, v16, v16", 16, 2),
+        ("vfwadd.wv v8, v16, v24", 16, 1),
+        ("vfwadd.wv v8, v8, v16", 16, 4),
+        ("vfwadd.wv v31, v30, v29", 16, 0.25),
+        ("vlseg3e8.v v8, 0(t6)", 8, 1),
+        ("vlseg3e8.v v8, (t6)", 8, 2),
+        ("vlseg3e8.v v29, (t6)", 32, 1),
+        ("vloxseg3ei16.v v8, 0(t6), v16", 8, 2),
+        ("vloxseg3ei16.v v8, (t6), v16", 16, 1),
+        ("vloxseg3ei16.v v8, (t6), v16", 32, 2),
+        ("vloxseg3ei16.v v29, (t6), v16", 64, 0.5),
+    )
+    for masked in (False, True)
+) + (("vfmul.vv v31, v0, v31", 16, 0.25),)
+
+_HALF_PRODUCTS = (
+    (0x7d00, 0x3c00), (0x7c00, 0), (0xfc00, 0x4000), (0xfe00, 0x3c00),
+    (0x0400, 0x3bff), (0x0400, 0x3bfe), (0x03ff, 0x3c01), (0x83ff, 0x3c01),
+    (0x0001, 0x3800), (0x8001, 0x3800), (0x7bff, 0x3c01), (0xfbff, 0x3c01),
+    (0x0000, 0xbc00), (0x8000, 0xbc00), (0x3c01, 0x3c01), (0x3bff, 0x3bff),
+)
+
+
 def _case_state(insn, sew, vl, vlmax, vtype, mask, vxrm, sticky):
     data = _input_state(insn, sew, vl, vlmax, vtype, mask)
     for name, value in (("vxrm", vxrm), ("vxsat", sticky), ("vcsr", (vxrm << 1) | sticky)):
@@ -89,10 +120,24 @@ def _case_state(insn, sew, vl, vlmax, vtype, mask, vxrm, sticky):
         start = _GUARD + int(reg[1:]) * VREG_SIZE + lane * width
         data[start:start + width] = value.to_bytes(width, "little")
 
-    if insn.opcode.startswith("vluxei"):
-        width = int(insn.opcode.removeprefix("vluxei").removesuffix(".v")) // 8
+    if insn.opcode.startswith(("vluxei", "vloxseg")):
+        width = int(insn.opcode.rsplit("ei", 1)[1].removesuffix(".v")) // 8
         for lane in range(vlmax):
             write(insn.operands[2], lane, width, (lane * 19 * (sew // 8) + 128) % 256)
+    elif sew == 16 and insn.opcode == "vfmul.vv":
+        rng = Random(317 + vl)
+        for lane in range(vlmax):
+            if lane < len(_HALF_PRODUCTS):
+                lhs, rhs = _HALF_PRODUCTS[lane]
+            else:
+                lhs, rhs = (rng.randrange(1 << 16) for _ in range(2))
+            write(insn.operands[1], lane, 2, lhs)
+            write(insn.operands[2], lane, 2, rhs)
+    elif sew == 16 and insn.opcode == "vfwadd.wv":
+        wide_values = (0x3f800000, 0xbf800000, 0x80000000, 0, 1, 0x7f800000, 0xff800000, 0x7f800001)
+        for lane in range(vlmax):
+            write(insn.operands[1], lane, 4, wide_values[lane % len(wide_values)])
+            write(insn.operands[2], lane, 2, _HALF_PRODUCTS[lane % len(_HALF_PRODUCTS)][0])
     elif insn.opcode in {"vfwredosum.vs", "vfwredusum.vs"}:
         # Exact operands make ordered and unordered widening sums comparable.
         for lane in range(vlmax):
@@ -118,10 +163,10 @@ def _native_state_tail():
     )
 
 
-def _fixture(scalar_translate):
+def _fixture(scalar_translate, cases=None):
     native, scalar, probes, rows, descriptions, inputs = [], [], [], [], [], bytearray()
     parser = AsmParser()
-    for index, (source, sew, lmul) in enumerate(_cases()):
+    for index, (source, sew, lmul) in enumerate(_cases() if cases is None else cases):
         insn = parser.parse_string(source)[0]
         opcode = insn.opcode
         init = f"sew={sew},lmul={lmul},tu,mu"
@@ -162,9 +207,14 @@ def _fixture(scalar_translate):
                 elif opcode in {"vsaddu.vx", "vssubu.vx", "vmax.vx"} and vl == 1:
                     integer = 0
                 frm = vxrm if opcode in _FIXED else vl % 5
-                inputs.extend(_case_state(insn, sew, vl, vlmax, state.vtype, mask, vxrm, vl % 2))
-                rows.append((name, frm, fp, integer))
-                descriptions.append(f"{source} e{sew} m{lmul} VL={vl} vxrm={vxrm} mask={masks.index(mask)}")
+                frm_modes = range(5) if sew == 16 and opcode in {"vfmul.vv", "vfwadd.wv"} else (frm,)
+                data = _case_state(insn, sew, vl, vlmax, state.vtype, mask, vxrm, vl % 2)
+                for rounding in frm_modes:
+                    inputs.extend(data)
+                    rows.append((name, rounding, fp, integer))
+                    descriptions.append(
+                        f"{source} e{sew} m{lmul} VL={vl} vxrm={vxrm} frm={rounding} mask={masks.index(mask)}"
+                    )
     return native, scalar, probes, rows, descriptions, inputs
 
 
@@ -218,9 +268,9 @@ int main(void) {
 """
 
 
-def test_scalar_corpus_opcodes_match_native_rvv(tmp_path, memory_riscv_tools):
+def _check_fixture(tmp_path, tools, cases=None, **execute_options):
     native, scalar, probes, rows, descriptions, inputs = _fixture(
-        lambda source, sew, lmul: _translate(source, sew, lmul, "scalar")
+        lambda source, sew, lmul: _translate(source, sew, lmul, "scalar"), cases
     )
     decls = [f"extern uint64_t native_{name}(uint64_t,uint64_t), scalar_{name}(uint64_t,uint64_t);" for name in probes]
     table = [f"{{ native_{name}, scalar_{name}, {frm}, 0x{fp:x}ULL, 0x{integer:x}ULL }}"
@@ -233,13 +283,25 @@ def test_scalar_corpus_opcodes_match_native_rvv(tmp_path, memory_riscv_tools):
     (tmp_path / "cases.txt").write_text("\n".join(f"{i} {case}" for i, case in enumerate(descriptions)))
     main = (_COMPARE.replace("@SIZE@", str(_SIZE)).replace("@GUEST_BYTES@", str(_GUEST_BYTES))
             .replace("@PROBES@", "\n".join(decls)).replace("@CASES@", ",\n".join(table)))
-    _execute(tmp_path / "comparison", memory_riscv_tools, "\n".join(asm), main, VREG_SIZE * 8)
+    _execute(tmp_path / "comparison", tools, "\n".join(asm), main, VREG_SIZE * 8, **execute_options)
+
+
+def test_scalar_corpus_opcodes_match_native_rvv(tmp_path, memory_riscv_tools):
+    _check_fixture(tmp_path, memory_riscv_tools)
+
+
+def test_scalar_half_and_three_field_forms_match_native_rvv(tmp_path, memory_riscv_tools):
+    _check_fixture(
+        tmp_path, memory_riscv_tools, _FP16_AND_SEGMENT_CASES,
+        march="rv64gcv_zfh_zvfh", cpu_extensions=",zfh=true,zvfh=true",
+    )
 
 
 @pytest.mark.parametrize("source", [
     "vmerge.vxm v8,v16,a2,v1", "vmerge.vxm v8,v0,a2,v0",
     "vslide1up.vx v8,v8,a2", "vs8r.v v7,0(t6)",
     "vwaddu.vv v8,v8,v24", "vwmaccsu.vx v8,a2,v9", "vlsseg8e8.v v28,0(t6),a2",
+    "vlseg3e8.v v30,0(t6)", "vloxseg3ei16.v v8,0(t6),v10",
 ])
 def test_scalar_corpus_rejects_reserved_operands(source):
     with pytest.raises(UnsupportedInstructionError):
