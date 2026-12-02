@@ -13,7 +13,7 @@ python3 tools/generate_support_docs.py --check
 
 | 后端/profile | 注册数 | fallback | 说明 |
 |---|---:|---|---|
-| 标量 RV64 | 178 | 抛出异常，CLI 失败 | `rvv_sbt.py` |
+| 标量 RV64 | 184 | 抛出异常，CLI 失败 | `rvv_sbt.py` |
 | RVV256 宽 profile | 199 | 诊断 + `ebreak` | `rvv_sbt_rvv.py` 默认 |
 | RVV256 保守 profile | 199 | 诊断 + `ebreak` | `rvv_sbt_rvv.py --conservative` |
 | RVV256→RVV1024 过渡 | 205 | 诊断 + `ebreak` | `rvv_sbt_rvv1024.py` |
@@ -22,9 +22,9 @@ python3 tools/generate_support_docs.py --check
 
 在 RV64 上执行；未注册 opcode 通过公共 `UnsupportedInstructionError` 失败。分段加载按 EEW/SEW 计算 EMUL，并要求 NFIELDS × EMUL ≤ 8。`vcompress.vm` 的第三个操作数指定掩码寄存器。
 
-注册总数：**178**。分类计数：arithmetic=98, config=3, csr=13, mask-compare=7, mask-logic=3, mask-merge=2, mask-scan=1, memory-load=33, memory-store=18。
+注册总数：**184**。分类计数：arithmetic=99, config=3, csr=13, mask-compare=8, mask-logic=3, mask-merge=2, mask-scan=1, memory-load=35, memory-store=20。
 
-### `arithmetic`（98）
+### `arithmetic`（99）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
@@ -96,6 +96,7 @@ python3 tools/generate_support_docs.py --check
 | `vor.vv` | `vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
 | `vredsum.vs` | `vd-m1, vs2-lmul, vs1-m1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
 | `vrem.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
+| `vrsub.vi` | `vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `modular-integer` | `exact-integer` |
 | `vsaddu.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `exact-integer` |
 | `vslide1down.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vslide1up.vx` | `vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
@@ -153,7 +154,7 @@ python3 tools/generate_support_docs.py --check
 | `csrw` | `vector-csr, rs1` | 指令内决定/不依赖 | 指令内决定/不依赖 | `forbidden` | `not-applicable` | `not-applicable` | 否 | 是 | `scalar-sequence` | `raw-csr-value` | `not-applicable` |
 | `csrwi` | `vector-csr, zimm` | 指令内决定/不依赖 | 指令内决定/不依赖 | `forbidden` | `not-applicable` | `not-applicable` | 否 | 是 | `scalar-sequence` | `raw-csr-value` | `not-applicable` |
 
-### `mask-compare`（7）
+### `mask-compare`（8）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
@@ -161,6 +162,7 @@ python3 tools/generate_support_docs.py --check
 | `vmfle.vf` | `mask-vd, vs2, fp-rs1` | e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vmsgt.vi` | `mask-vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vmsgtu.vv` | `mask-vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vmsleu.vi` | `mask-vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `unsigned-compare` | `not-applicable` |
 | `vmslt.vx` | `mask-vd, vs2, rs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vmsltu.vv` | `mask-vd, vs2, vs1` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vmsne.vi` | `mask-vd, vs2, simm5` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
@@ -186,13 +188,15 @@ python3 tools/generate_support_docs.py --check
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
 | `vcpop.m` | `rd, mask-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `require-zero` | 是 | 否 | `scalar-sequence` | `mask-bits` | `not-applicable` |
 
-### `memory-load`（33）
+### `memory-load`（35）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
+| `vl1r.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vl1re16.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vl1re32.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vl1re64.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vl1re8.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vl8re32.v` | `vd, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `undisturbed` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vle16.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
 | `vle32.v` | `vd, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
@@ -224,11 +228,12 @@ python3 tools/generate_support_docs.py --check
 | `vluxei64.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vluxei8.v` | `vd, base, index-vs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `undisturbed` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 
-### `memory-store`（18）
+### `memory-store`（20）
 
 | opcode | 合法 operand form | SEW | LMUL | mask | tail | vstart | 旧 vd | vtype 无关 | 目标 mnemonic | 有符号性 | 舍入 |
 |---|---|---|---|---|---|---|---:|---:|---|---|---|
 | `vs1r.v` | `vs3, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `not-applicable` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vs2r.v` | `vs3, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `not-applicable` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vs8r.v` | `vs3, (rs1)` | 指令内决定/不依赖 | mf8/mf4/mf2/m1/m2/m4/m8 | `forbidden` | `not-applicable` | `architectural` | 否 | 是 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vse16.v` | `vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vse32.v` | `vs3, (rs1)` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `not-applicable` | `not-applicable` |
@@ -241,6 +246,7 @@ python3 tools/generate_support_docs.py --check
 | `vsseg3e8.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vsseg4e32.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vsseg4e64.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
+| `vsseg8e32.v` | `tuple-vs3, base` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |
 | `vssseg2e32.v` | `tuple vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
 | `vssseg2e64.v` | `tuple vs3, (rs1), rs2` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `signed-byte-stride` | `not-applicable` |
 | `vssseg2e8.v` | `tuple-vs3, base, byte-stride` | e8/e16/e32/e64 | mf8/mf4/mf2/m1/m2/m4/m8 | `v0-only` | `not-applicable` | `architectural` | 是 | 否 | `scalar-sequence` | `bit-preserving` | `not-applicable` |

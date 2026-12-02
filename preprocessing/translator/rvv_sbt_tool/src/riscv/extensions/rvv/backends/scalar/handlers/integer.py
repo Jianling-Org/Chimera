@@ -30,6 +30,12 @@ def _build_elementwise_lines(context) -> list[str]:
         rhs = temps.alloc_gpr()
     elif form == "vx":
         rhs, scalar_setup = _scalar_operand(context, insn.operands[2], size, signed=True)
+    elif operation == "vrsub":
+        immediate = _integer_immediate(insn.operands[2])
+        rhs = "zero"
+        if immediate:
+            rhs = temps.alloc_gpr()
+            scalar_setup = [f"    li      {rhs}, {immediate}"]
     elif form == "vi":
         shift = _integer_immediate(insn.operands[2], unsigned=True) & (size * 8 - 1)
     setup, steps, address = _lane_addresses(context, tuple(registers))
@@ -41,6 +47,8 @@ def _build_elementwise_lines(context) -> list[str]:
             active.append(f"    {_LOAD[size]:<7} {rhs}, {address(vs1, size, lane)}")
         if operation in _BINARY:
             active.append(f"    {_BINARY[operation]:<7} {lhs}, {lhs}, {rhs}")
+        elif operation == "vrsub":
+            active.append(f"    sub     {lhs}, {rhs}, {lhs}")
         elif operation == "vneg":
             active.append(f"    neg     {lhs}, {lhs}")
         elif operation == "vsra":

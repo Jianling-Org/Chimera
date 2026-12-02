@@ -34,6 +34,7 @@ vand.vx vfsub.vf vfwredusum.vs vfadd.vf vfdiv.vv vfcvt.x.f.v vfredmin.vs
 vl1re16.v vfmin.vv vwredsum.vs vslidedown.vi vfmax.vv vfredmax.vs
 vluxei16.v vluxei32.v vmsltu.vv
 vlseg4e8.v vmacc.vv vsseg3e8.v
+vs2r.v vsseg8e32.v vl1r.v vl1re8.v vrsub.vi vmsleu.vi
 """.split()
 
 _FIXED = {"vnclipu.wi", "vnclip.wi", "vnclipu.wx", "vssra.vi", "vaaddu.vv", "vsaddu.vx", "vssubu.vx"}
@@ -86,6 +87,16 @@ def _cases():
         ("vsseg3e8.v v10, (t6), v0.t", 8, 0.5),
         ("vid.v v8, v0.t", 8, 8),
         ("vfmv.v.f v8, f0", 32, 1),
+        ("vs2r.v v2, 0(t6)", 8, 1),
+        ("vl1r.v v12, 0(t6)", 8, 1),
+        ("vsseg8e32.v v8, (t6), v0.t", 16, 0.5),
+        ("vsseg8e32.v v20, (t6)", 64, 2),
+        ("vrsub.vi v8, v8, -4", 8, 1),
+        ("vrsub.vi v8, v16, 0, v0.t", 64, 2),
+        ("vmsleu.vi v0, v0, 1", 8, 1),
+        ("vmsleu.vi v0, v16, -2, v0.t", 16, 2),
+        ("vmsleu.vi v8, v16, -16", 32, 2),
+        ("vmsleu.vi v8, v16, -2", 64, 1),
     )
 
 
@@ -190,6 +201,12 @@ def _case_state(insn, spec, sew, vl, vlmax, vtype, mask, vxrm, sticky):
         width = int(insn.opcode.rsplit("ei", 1)[1].removesuffix(".v")) // 8
         for lane in range(vlmax):
             write(insn.operands[2], lane, width, (lane * 19 * (sew // 8) + 128) % 256)
+    elif insn.opcode == "vmsleu.vi":
+        maximum = (1 << sew) - 1
+        values = (maximum, maximum - 1, maximum - 2, 0, 1, 2, 15, 16,
+                  maximum - 15, maximum - 14, 1 << (sew - 1))
+        for lane in range(vlmax):
+            write(insn.operands[1], lane, sew // 8, values[lane % len(values)])
     elif sew == 16 and insn.opcode in {"vfmul.vv", "vfadd.vv"}:
         pairs = _HALF_PRODUCTS if insn.opcode == "vfmul.vv" else _HALF_SUMS
         rng = Random(317 + vl)
@@ -266,7 +283,7 @@ def _fixture(scalar_translate, cases=None, *, restart=False):
         state = StateTracker(vlenb=VREG_SIZE)
         state.apply_vtype_spec(parse_init_vtype(init))
         vlmax = state.get_vlmax()
-        offset = _BASE + (1 if opcode in {"vs8r.v", "vse8.v"} else (2 if opcode == "vl1re16.v" else 0))
+        offset = _BASE + (1 if opcode in {"vs2r.v", "vs8r.v", "vse8.v"} else (2 if opcode == "vl1re16.v" else 0))
         setup = f"    lla t6,memory\n    addi t6,t6,{offset}\n    fmv.d.x ft0,a0\n    mv a2,a1\n"
         csr_setup = (
             f"    lla t3,simulated_cpu_state\n    li t4,{CSR_OFFSETS['vcsr']}\n    add t3,t3,t4\n"
@@ -418,6 +435,8 @@ def test_scalar_all_restartable_opcodes_match_native_rvv(tmp_path, memory_riscv_
 
 
 @pytest.mark.parametrize("source", [
+    "vs2r.v v3,0(t6)", "vsseg8e32.v v8,0(t6)", "vl1r.v v12,0(t6),v0.t",
+    "vrsub.vi v8,v16,16", "vmsleu.vi v8,v16,16", "vmsleu.vi v0,v0,1,v0.t",
     "vmerge.vxm v8,v16,a2,v1", "vmerge.vxm v8,v0,a2,v0",
     "vslide1up.vx v8,v8,a2", "vs8r.v v7,0(t6)",
     "vwaddu.vv v8,v8,v24", "vwmaccsu.vx v8,a2,v9", "vlsseg8e8.v v28,0(t6),a2",

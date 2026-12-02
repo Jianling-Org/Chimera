@@ -15,6 +15,14 @@ def _address(context, out: str, register: str) -> list[str]:
     return StateAccessEmitter.emit_address(out, "t6", context.layout.get_offset(register)).splitlines()
 
 
+def _emit_vmsleu_vi(load: str, value: str, address: str, immediate: int) -> list[str]:
+    if immediate == -1:
+        return [f"    li      {value}, 1"]
+    # Sign extension preserves the unsigned order of SEW-wide values.
+    return [f"    {load:<7} {value}, {address}",
+            f"    sltiu   {value}, {value}, {immediate + 1}"]
+
+
 def _build_compare_lines(context) -> list[str]:
     insn = context.instruction
     vd, vs2, operand = insn.operands[:3]
@@ -83,6 +91,8 @@ def _build_compare_lines(context) -> list[str]:
         else:
             lines.append(f"    {load:<7} {fp}, {address(vs2, size)}")
         lines.append(f"    {compare}")
+    elif insn.opcode == "vmsleu.vi":
+        lines.extend(_emit_vmsleu_vi(_LOAD[size], predicate, address(vs2, size), immediate))
     else:
         load = (_LOAD_UNSIGNED if unsigned else _LOAD)[size]
         lines.append(f"    {load:<7} {predicate}, {address(vs2, size)}")

@@ -46,7 +46,7 @@ class ScalarLowerer:
             implementation = builder.func if isinstance(builder, partial) else builder
             preserves_zero = implementation in (
                 arithmetic._build_integer_lines,
-                arithmetic._build_vmseq_vi_lines,
+                arithmetic._build_mask_immediate_lines,
                 arithmetic._build_float_elementwise_lines,
                 arithmetic._build_float_conversion_lines,
                 arithmetic._build_whole_register_move_lines,
@@ -277,6 +277,7 @@ def build_scalar_registry() -> HandlerRegistry:
         ("vfwmacc.vv", "wide vd, narrow vs1, narrow vs2", ("wide-vd", "narrow-vs1", "narrow-vs2"), 3, arithmetic._build_vfwmacc_vv_lines, _WIDE_FLOAT_SEWS, True, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
         ("vadd.vv", "vd, vs2, vs1", ("vd", "vs2", "vs1"), 3, arithmetic._build_vadd_vv_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
         ("vadd.vi", "vd, vs2, simm5", ("vd", "vs2", "simm5"), 3, arithmetic._build_integer_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
+        ("vrsub.vi", "vd, vs2, simm5", ("vd", "vs2", "simm5"), 3, integer._build_elementwise_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
         ("vadd.vx", "vd, vs2, rs1", ("vd", "vs2", "rs1"), 3, arithmetic._build_vadd_vx_lines, _ALL_SEWS, False, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
         ("vfmv.v.f", "vd, fp-rs1", ("vd", "fp-rs1"), 2, arithmetic._build_vfmv_v_f_lines, _FLOAT_SEWS, False, False, MaskPolicy.FORBIDDEN, "floating-point", "not-applicable"),
         ("vfmv.s.f", "vd, fp-rs1", ("vd", "fp-rs1"), 2, arithmetic._build_vfmv_s_f_lines, _FLOAT_SEWS, False, False, MaskPolicy.FORBIDDEN, "floating-point", "not-applicable"),
@@ -307,7 +308,7 @@ def build_scalar_registry() -> HandlerRegistry:
         ("vmacc.vv", "vd, vs1, vs2", ("vd", "vs1", "vs2"), 3, arithmetic._build_integer_lines, _ALL_SEWS, True, False, MaskPolicy.V0_ONLY, "modular-integer", "exact-integer"),
         ("vwmacc.vv", "wide vd, narrow vs1, narrow vs2", ("wide-vd", "narrow-vs1", "narrow-vs2"), 3, arithmetic._build_integer_lines, frozenset({8, 16, 32}), True, False, MaskPolicy.V0_ONLY, "signed-widen-multiply", "exact-integer"),
         ("vzext.vf2", "vd, half-width vs2", ("vd", "narrow-vs2"), 2, arithmetic._build_integer_lines, frozenset({16, 32, 64}), False, False, MaskPolicy.V0_ONLY, "zero-extension", "exact-integer"),
-        ("vmseq.vi", "mask vd, vs2, simm5", ("mask-vd", "vs2", "simm5"), 3, arithmetic._build_vmseq_vi_lines, _ALL_SEWS, True, False, MaskPolicy.V0_ONLY, "equality-compare", "exact-integer"),
+        ("vmseq.vi", "mask vd, vs2, simm5", ("mask-vd", "vs2", "simm5"), 3, arithmetic._build_mask_immediate_lines, _ALL_SEWS, True, False, MaskPolicy.V0_ONLY, "equality-compare", "exact-integer"),
         ("vfcvt.f.x.v", "vd, signed vs2", ("vd", "signed-vs2"), 2, arithmetic._build_float_conversion_lines, _FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "signed-integer-to-floating-point", "architectural-frm"),
         ("vfwcvt.f.f.v", "wide vd, narrow vs2", ("wide-vd", "narrow-vs2"), 2, arithmetic._build_float_conversion_lines, _WIDE_FLOAT_SEWS, False, False, MaskPolicy.V0_ONLY, "floating-point", "architectural-frm"),
     )
@@ -371,11 +372,14 @@ def build_scalar_registry() -> HandlerRegistry:
         )
 
     for opcode, operand, category, reads, writes in (
+        ("vl1r.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
+        ("vl1re8.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
         ("vl1re32.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
         ("vl1re64.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
         ("vl1re16.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
         ("vl8re32.v", "vd", "memory-load", ("memory", "vlenb"), ("vreg",)),
         ("vs1r.v", "vs3", "memory-store", ("vreg", "vlenb"), ("memory",)),
+        ("vs2r.v", "vs3", "memory-store", ("vreg", "vlenb"), ("memory",)),
         ("vs8r.v", "vs3", "memory-store", ("vreg", "vlenb"), ("memory",)),
     ):
         _register(
@@ -505,6 +509,8 @@ def _register_extended_data_specs(registry: HandlerRegistry) -> None:
         for opcode in opcodes:
             add(opcode, order, mask._build_compare_lines, category="mask-compare",
                 sews=sews, reads_old_vd=True)
+    add("vmsleu.vi", ("mask-vd", "vs2", "simm5"), arithmetic._build_mask_immediate_lines,
+        category="mask-compare", reads_old_vd=True, signedness="unsigned-compare")
     for opcode, order in (
         ("vmand.mm", ("mask-vd", "mask-vs2", "mask-vs1")),
         ("vmandn.mm", ("mask-vd", "mask-vs2", "mask-vs1")),
@@ -541,6 +547,7 @@ def _register_extended_data_specs(registry: HandlerRegistry) -> None:
         partial(memory._build_indexed_load_lines, index_eew=16, fields=3), category="memory-load")
     for prefix, eew, fields in (
         ("vsseg", 8, 3), ("vsseg", 32, 4), ("vsseg", 64, 4),
+        ("vsseg", 32, 8),
         ("vlseg", 8, 3), ("vlseg", 8, 4), ("vlseg", 16, 4), ("vlseg", 16, 8),
         ("vlsseg", 8, 4), ("vlsseg", 8, 6), ("vlsseg", 8, 8),
         ("vssseg", 8, 2), ("vssseg", 8, 4), ("vssseg", 8, 6),

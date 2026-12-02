@@ -198,7 +198,7 @@ def _build_whole_register_memory_lines(context) -> list[str]:
         block_bytes = total_bytes
     else:
         guest_address = guest
-        block_bytes = 32
+        block_bytes = 64 if insn.opcode == "vs2r.v" else 32
         loop = context.new_label("whole_reg_words")
         lines.extend([
             f"    mv      {guest}, {guest_base}",
@@ -227,7 +227,8 @@ def _build_whole_register_memory_lines(context) -> list[str]:
     lines.extend(_emit_copy_loop(context, remaining, src, dst, value, 4))
     lines.extend([f"    j       {done}", f"{bytewise}:", f"    li      {remaining}, {total_bytes}"])
     lines.extend(_emit_copy_loop(context, remaining, src, dst, value, 1))
-    element_bytes = 1 if is_store else int(insn.opcode.split("e")[1].removesuffix(".v")) // 8
+    encoded_width = insn.opcode.partition("e")[2].removesuffix(".v")
+    element_bytes = int(encoded_width) // 8 if encoded_width else 1
     lines.extend([
         f"    j       {done}", f"{resume}:",
         f"    li      {value}, {total_bytes // element_bytes}", f"    bgeu    {remaining}, {value}, {done}",
@@ -916,15 +917,17 @@ def _build_segment_lines(context, *, eew: int, fields: int, is_strided: bool, is
             ])
         return active
 
-    if rs2 is None and eew == 8 and fields == 4 and not is_store and mask_offset is None:
-        # The compact byte loop uses the vector pointer as its end test.
-        loop = context.new_label("vlseg4e8_v")
+    compact = (eew, fields, is_store) in {(8, 4, False), (32, 8, True)}
+    if rs2 is None and compact and mask_offset is None:
+        # Use the end pointer instead of decrementing a second loop counter.
+        loop = context.new_label(insn.opcode.replace(".", "_"))
+        lines.extend(_resume_unmasked(context, remaining, ((src, fields * size), (dst, size)), value, done))
+        _emit_element_shift(lines, element_size=size, shift_reg=remaining)
         lines.extend([
-            *_resume_unmasked(context, remaining, ((src, 4), (dst, 1)), value, done),
             f"    add     {remaining}, {dst}, {remaining}",
             f"{loop}:", *emit_lane(0),
-            f"    addi    {src}, {src}, 4",
-            f"    addi    {dst}, {dst}, 1",
+            f"    addi    {src}, {src}, {fields * size}",
+            f"    addi    {dst}, {dst}, {size}",
             f"    bne     {dst}, {remaining}, {loop}",
         ])
     elif fields == 3 and rs2 is None:

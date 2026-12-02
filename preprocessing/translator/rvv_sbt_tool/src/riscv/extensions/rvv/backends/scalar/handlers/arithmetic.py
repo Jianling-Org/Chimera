@@ -1794,7 +1794,7 @@ def _build_integer_lines(context) -> list[str]:
     return lines
 
 
-def _build_vmseq_vi_lines(context) -> list[str]:
+def _build_mask_immediate_lines(context) -> list[str]:
     """Accumulate one mask byte before writing it, preserving inactive bits."""
     insn, state, layout = context.instruction, context.state, context.layout
     vd, vs2, immediate = insn.operands[:3]
@@ -1807,7 +1807,14 @@ def _build_vmseq_vi_lines(context) -> list[str]:
         mask_address, enabled = (temps.alloc_gpr() for _ in range(2))
     size = state.sew // 8
     load = _get_int_instr(state.sew, 'load')
-    loop = context.new_label("vmseq_vi")
+    loop = context.new_label(insn.opcode.replace(".", "_"))
+
+    def predicate_at(address: str) -> list[str]:
+        if insn.opcode == "vmsleu.vi":
+            return mask._emit_vmsleu_vi(load, value, address, immediate)
+        return [f"    {load:<7} {value}, {address}", f"    addi    {value}, {value}, {-immediate}",
+                f"    seqz    {value}, {value}"]
+
     lines = [f"    # {insn.opcode} {insn.op_str}"]
     lines.extend(_load_state(scratch, "vstart"))
     lines.append(f"    bnez    {scratch}, {loop}_resume")
@@ -1822,9 +1829,7 @@ def _build_vmseq_vi_lines(context) -> list[str]:
     # All eight sources are read before the byte store, including when vd or
     # the input mask overlaps vs2. Only internal state loads are speculated.
     for lane in range(8):
-        lines.extend((f"    {load:<7} {value}, {lane * size}({src})",
-                      f"    addi    {value}, {value}, {-immediate}",
-                      f"    seqz    {value}, {value}"))
+        lines.extend(predicate_at(f"{lane * size}({src})"))
         if lane:
             lines.append(f"    slli    {value}, {value}, {lane}")
         lines.append(f"    or      {result}, {result}, {value}")
@@ -1844,9 +1849,7 @@ def _build_vmseq_vi_lines(context) -> list[str]:
                   f"    li      {bit}, 1"))
     if masked:
         lines.append(f"    lbu     {enabled}, 0({mask_address})")
-    lines.extend((f"{loop}_bit:", f"    {load:<7} {value}, 0({src})",
-                  f"    addi    {value}, {value}, {-immediate}",
-                  f"    seqz    {value}, {value}", f"    neg     {value}, {value}"))
+    lines.extend((f"{loop}_bit:", *predicate_at(f"0({src})"), f"    neg     {value}, {value}"))
     lines.append(f"    and     {scratch}, {bit}, {enabled}" if masked else f"    mv      {scratch}, {bit}")
     lines.extend((f"    and     {value}, {value}, {scratch}", f"    not     {scratch}, {scratch}",
                   f"    and     {result}, {result}, {scratch}", f"    or      {result}, {result}, {value}",
